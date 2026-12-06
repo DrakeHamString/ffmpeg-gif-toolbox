@@ -1253,7 +1253,9 @@ function Open-ToolWindow([string]$mode, [string]$source, $owner) {
         $info.CreateNoWindow = $true
         $info.EnvironmentVariables['ANIM_GUI_MODE'] = $mode
         $info.EnvironmentVariables['ANIM_GUI_DROP'] = $source
+
         $process = [Diagnostics.Process]::Start($info)
+
         $process.Dispose()
     } catch {
         [void][Windows.Forms.MessageBox]::Show($owner, $_.Exception.Message, 'Could not open tool', 'OK', 'Error')
@@ -2217,8 +2219,11 @@ if ($mode -eq 'grid') {
             [void][Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Could not select GIFs', 'OK', 'Warning')
         }
     })
-    $previewTimer.Add_Tick({ Refresh-GridImages })
+    $previewTimer.Add_Tick({
+        if ($form.Visible -and -not $layoutState.Resizing) { Refresh-GridImages }
+    })
     $animationTimer.Add_Tick({
+        if ($layoutState.Resizing) { return }
         if ($preview.Visible -and $previewPlayback.Total -gt 1 -and
             (Get-GridPreviewFrame) -ne $previewPlayback.PaintedFrame) {
             $preview.Invalidate()
@@ -2246,10 +2251,9 @@ if ($mode -eq 'grid') {
         $field.Add_TextChanged({
             $preview.Invalidate()
             $previewTimer.Stop()
-            $previewTimer.Start()
+            if ($form.Visible) { $previewTimer.Start() }
         })
     }
-    $previewTimer.Start()
     $activePanel = $grid
 }
 
@@ -2257,21 +2261,32 @@ $form.Text = $activePanel.Group.Text + ' - Animation Tools'
 $panels = @($activePanel)
 [void]$container.RowStyles.Add((New-Object Windows.Forms.RowStyle('Absolute', $activePanel.Height)))
 $container.Controls.Add($activePanel.Group, 0, 0)
-$layoutState = @{ Updating = $false }
+$layoutState = @{ Updating = $false; Resizing = $false }
+$layoutTimer = New-Object Windows.Forms.Timer
+$layoutTimer.Interval = 32
 function Set-OptionGrid($options) {
     $count = $options.Controls.Count
     if (-not $count) { return }
     $width = [Math]::Max(1, $options.ClientSize.Width)
-    $captions = @($options.Controls | ForEach-Object { $_.Controls[0] })
-    $captionWidth = ($captions | ForEach-Object { $_.GetPreferredSize([Drawing.Size]::Empty).Width } |
-        Measure-Object -Maximum).Maximum + 2
-    foreach ($caption in $captions) { $caption.Width = $captionWidth }
-    $preferred = @($options.Controls | ForEach-Object { $_.GetPreferredSize([Drawing.Size]::Empty) })
-    $minWidth = [Math]::Max(144, ($preferred | Measure-Object Width -Maximum).Maximum + 8)
+    $measurements = $options.Tag
+    if ($measurements -and $measurements.Width -eq $width -and $measurements.Count -eq $count -and $measurements.Font -eq $options.Font) { return }
+    if (-not $measurements -or $measurements.Count -ne $count -or $measurements.Font -ne $options.Font) {
+        $captions = @($options.Controls | ForEach-Object { $_.Controls[0] })
+        $captionWidth = ($captions | ForEach-Object { $_.GetPreferredSize([Drawing.Size]::Empty).Width } |
+            Measure-Object -Maximum).Maximum + 2
+        foreach ($caption in $captions) { $caption.Width = $captionWidth }
+        $preferred = @($options.Controls | ForEach-Object { $_.GetPreferredSize([Drawing.Size]::Empty) })
+        $measurements = @{ Count = $count; Font = $options.Font; Width = -1
+            MinWidth = [Math]::Max(144, ($preferred | Measure-Object Width -Maximum).Maximum + 8)
+            Height = ($preferred | Measure-Object Height -Maximum).Maximum + 6 }
+        $options.Tag = $measurements
+    }
+    $measurements.Width = $width
+    $minWidth = $measurements.MinWidth
     $targetColumns = [Math]::Ceiling([Math]::Sqrt($count))
     $columns = [Math]::Max(1, [Math]::Min($targetColumns, [Math]::Floor($width / $minWidth)))
     $cellWidth = [int][Math]::Floor($width / $columns)
-    $cellHeight = ($preferred | Measure-Object Height -Maximum).Maximum + 6
+    $cellHeight = $measurements.Height
     $options.SuspendLayout()
     try {
         foreach ($cell in $options.Controls) {
@@ -2288,13 +2303,16 @@ function Update-OptionLayout {
         $clientWidth = if ($mode -eq 'grid') { $gridViewport.Width } else { $container.ClientSize.Width }
         if ($mode -eq 'grid') {
             $container.Width = [Math]::Max(1, $clientWidth - [Windows.Forms.SystemInformation]::VerticalScrollBarWidth)
+            $scroll = $gridViewport.AutoScrollPosition
+            if ($scroll.X -lt 0) { $gridViewport.AutoScrollPosition = [Drawing.Point]::new(0, -$scroll.Y) }
         }
         $viewportWidth = $clientWidth - $container.Padding.Horizontal
         $viewportWidth -= [Windows.Forms.SystemInformation]::VerticalScrollBarWidth + 4
         $container.ColumnStyles[0].SizeType = 'Absolute'
         $container.ColumnStyles[0].Width = [Math]::Max(1, $viewportWidth)
         $container.PerformLayout()
-        for ($pass = 0; $pass -lt 2; $pass++) {
+        $passes = if ($layoutState.Resizing) { 1 } else { 2 }
+        for ($pass = 0; $pass -lt $passes; $pass++) {
             $container.SuspendLayout()
             try {
                 foreach ($pane in $panels) {
@@ -2333,14 +2351,40 @@ function Update-OptionLayout {
 $form.Add_Shown({
     Update-OptionLayout
     if ($mode -eq 'grid') {
-        # Wait until WinForms applies the final text-box bounds before repainting the initial path.
+        # Raise this independent tool at startup, then restore its normal window ordering.
+        $form.TopMost = $true
+        $form.Activate()
         [void]$form.BeginInvoke([Action]{
+            $form.TopMost = $false
             $activePanel.Source.Select(0, 0)
             $activePanel.Source.Refresh()
+            $previewTimer.Start()
         })
     }
 })
-$form.Add_SizeChanged({ Update-OptionLayout })
+$layoutTimer.Add_Tick({
+    $layoutTimer.Stop()
+    Update-OptionLayout
+})
+$form.Add_ResizeBegin({
+    $layoutState.Resizing = $true
+    $layoutTimer.Stop()
+    if ($mode -eq 'grid') { $previewClock.Stop() }
+})
+$form.Add_ResizeEnd({
+    $layoutState.Resizing = $false
+    $layoutTimer.Stop()
+    Update-OptionLayout
+    if ($mode -eq 'grid' -and $animationTimer.Enabled) { $previewClock.Start() }
+})
+$onWindowSizeChanged = {
+    if (-not $form.Visible) { return }
+    if ($layoutState.Resizing) {
+        Update-OptionLayout
+    } elseif (-not $layoutTimer.Enabled) { $layoutTimer.Start() }
+}
+if ($mode -eq 'grid') { $gridViewport.Add_SizeChanged($onWindowSizeChanged) }
+else { $form.Add_SizeChanged($onWindowSizeChanged) }
 
 if ($env:ANIM_GUI_DROP) {
     $dropped = $env:ANIM_GUI_DROP
@@ -2435,6 +2479,8 @@ $form.Add_FormClosing({
 try { [void]$form.ShowDialog() }
 finally {
     $timer.Dispose()
+    $layoutTimer.Dispose()
+
     if ($mode -eq 'grid') {
         $previewTimer.Dispose()
         $animationTimer.Dispose()
