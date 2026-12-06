@@ -1,0 +1,44 @@
+name: Publish versioned releases
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '0.*/CHANGELOG.md'
+      - '.github/workflows/releases.yml'
+permissions:
+  contents: write
+concurrency:
+  group: publish-versioned-releases
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Package and publish archived versions
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mapfile -t versions < <(find . -maxdepth 1 -type d -printf '%f\n' | grep -E '^0\.[0-9]+$' | sort -V)
+          for version in "${versions[@]}"; do
+            tag="v$version"
+            if gh release view "$tag" >/dev/null 2>&1; then continue; fi
+            commit=$(git log --diff-filter=A --format=%H -- "$version/CHANGELOG.md" | tail -1)
+            dir=$(mktemp -d)
+            files=(animation_tools.bat CHANGELOG.md)
+            if git cat-file -e "$commit:$version/env.yaml" 2>/dev/null; then files+=(env.yaml); fi
+            for file in "${files[@]}"; do git show "$commit:$version/$file" > "$dir/$file"; done
+            asset="$RUNNER_TEMP/ffmpeg-gif-toolbox-$version.zip"
+            (cd "$dir" && zip -q "$asset" "${files[@]}")
+            awk -v v="$version" '$1=="##" {show=($2==v)} show' "$dir/CHANGELOG.md" > "$dir/notes.md"
+            test -s "$dir/notes.md"
+            printf '\nExtract the toolbox ZIP and place bin/ffmpeg.exe from a [Windows build listed by FFmpeg](https://ffmpeg.org/download.html#build-windows) beside animation_tools.bat.\n' >> "$dir/notes.md"
+            gh release create "$tag" "$asset" --target "$commit" --title "Animation Tools $version" --notes-file "$dir/notes.md"
+            gh release view "$tag" --json tagName,assets --jq '.tagName + " " + .assets[0].name'
+          done
