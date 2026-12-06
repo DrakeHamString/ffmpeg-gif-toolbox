@@ -110,6 +110,7 @@ grid:
   auto_name_from_input: true
   output_format: 'MP4' # MP4 or GIF. This also sets the output file extension.
   background_color: '#151e27'
+  detect_source_fps: true # Preserve the frame timing stored in the input GIFs.
   fps: 4
   clone_last_frame: false
   clone_frames: 1
@@ -124,7 +125,7 @@ grid:
   gif_color_limit: 'Auto' # Auto expands the largest input table to fit the combined palette colors, up to 256. Or 2, 4, 8, 16, 32, 64, 128, 256.
   gif_dither: 'Floyd-Steinberg' # None, Bayer, Heckbert, Floyd-Steinberg, Sierra 2, Sierra Lite, Sierra 3, Burkes, Atkinson
   keep_original_grid_numbers: true # Keep gaps when grids are unchecked.
-  individual_gif_settings: true # Keep separate GIF encoding settings for each grid.
+  individual_gif_settings: false # Edit GIF encoding and the grid background separately for each grid.
   split_into_numbered_grids: true # Use all GIFs and number the output files.
   match_outer_padding_to_gap: true # Match the outer edge to the gap between GIFs.
   horizontal_alignment: 'Center' # Left, Center, Right
@@ -165,7 +166,7 @@ grid:
             } else { $value = $parsed }
         } elseif ($choices.ContainsKey($key)) {
             if ($value -notin $choices[$key]) { $requirement = $choices[$key] -join ', ' }
-        } elseif ($key -in 'clone_last_frame','auto_name_from_input','match_outer_padding_to_gap','split_into_numbered_grids','keep_original_grid_numbers','individual_gif_settings','interpolate_frames') {
+        } elseif ($key -in 'clone_last_frame','auto_name_from_input','match_outer_padding_to_gap','split_into_numbered_grids','keep_original_grid_numbers','individual_gif_settings','detect_source_fps','interpolate_frames') {
             if ($value -notin 'true','false') { $requirement = 'true or false' }
             else { $value = $value -eq 'true' }
         } elseif ($key -eq 'background_color') {
@@ -180,7 +181,7 @@ grid:
             throw "$filename - grid.fps must be 100 or less for GIF output."
         }
         if ($values.interpolate_frames) {
-            if ($values.interpolation_fps -le $values.fps) {
+            if (!$values.detect_source_fps -and $values.interpolation_fps -le $values.fps) {
                 throw "$filename - grid.interpolation_fps must be higher than grid.fps when interpolation is enabled."
             }
             if ($values.output_format -eq 'GIF' -and $values.interpolation_fps -gt 100) {
@@ -249,6 +250,9 @@ function Get-GridGifInfo([string]$path, [bool]$keepImage) {
         if ($frames -lt 1) { throw "No GIF frames in $path." }
         $info = @{ Frames = $frames; Width = $image.Width; Height = $image.Height }
         if ($keepImage) {
+            $info.Timing = (Get-GifPaletteInfo ([IO.FileInfo]$path)).Timing
+            $info.Length = ([IO.FileInfo]$path).Length
+            $info.Stamp = ([IO.FileInfo]$path).LastWriteTimeUtc.Ticks
             $info.Image = $image
             $info.Stream = $stream
             $info.Frame = 0
@@ -278,7 +282,11 @@ function Get-GifPaletteInfo([IO.FileInfo]$file) {
         $local = $false
         $colors = [Collections.Generic.HashSet[int]]::new()
         $readGlobal = $false
+        $delays = [Collections.Generic.List[int]]::new()
         foreach ($frame in $decoder.Frames) {
+            $delay = [int]$frame.Metadata.GetQuery('/grctlext/Delay')
+            if ($delay -le 0) { $delay = 10 }
+            $delays.Add($delay)
             $size = $globalSize
             $usesLocal = $frame.Metadata.GetQuery('/imgdesc/LocalColorTableFlag')
             if ($usesLocal) {
@@ -297,6 +305,20 @@ function Get-GifPaletteInfo([IO.FileInfo]$file) {
         if (-not $largest) { throw 'Missing GIF frames.' }
         $info = @{ Colors = $largest; Local = $local; Entries = $colors
             Time = $file.LastWriteTimeUtc; Length = $file.Length }
+        $total = [int](($delays | Measure-Object -Sum).Sum)
+        $rate = 100.0 * $delays.Count / $total
+        $nominal = [int][Math]::Round($rate)
+        $regular = $nominal -gt 0 -and $total * $nominal -eq 100 * $delays.Count
+        $elapsed = 0; $frameNumber = 0; $unit = 100
+        foreach ($d in $delays) {
+            $elapsed += $d
+            $frameNumber++
+            if ([Math]::Abs($elapsed * $nominal - 100 * $frameNumber) -gt $nominal / 2) { $regular = $false }
+            $unit = Get-GreatestCommonDivisor $unit $d
+        }
+        $clock = if ($regular) { $nominal } else { [int](100 / $unit) }
+        $info.Timing = @{ Rate = $rate; Nominal = $(if ($regular) { $nominal } else { 0 }); Clock = $clock
+            Period = $total; Delays = $delays; Frames = $delays.Count }
         $paletteCache[$file.FullName] = $info
         return $info
     } finally { $stream.Dispose() }
@@ -310,11 +332,24 @@ function Update-GridColorNotice {
         $count = $paletteMatch.Count
         $auto = $box.SelectedIndex -eq 0
         $limit = if ($auto) { $paletteMatch.Colors } else { [int]$box.SelectedItem }
+        if ($auto) { $box.Tag.Text = $paletteMatch.Hint }
         if ($auto -and $paletteMatch.Colors -gt $paletteMatch.Largest) {
             $box.Tag.Text = "Auto raised from $($paletteMatch.Largest) to $limit"
         }
         $scope = if ($individualGif.Checked) { "Grid $($index + 1)" } else { 'All grids' }
-        $text = "${scope}: $count distinct input palette colors."
+        $text = "${scope}: $($paletteMatch.InputCount) distinct input palette colors; $count including backgrounds."
+        if ($paletteMatch.ExtraGrid) { $text += ' The grid background adds one color. Choose Palette to reuse an input color.' }
+        if (!$paletteMatch.ExtraGrid -and $paletteMatch.MissingBackground) {
+            $text += " The background adds a color in $($paletteMatch.MissingBackground) grid(s). Choose Palette for a shared color."
+        }
+        $extraTiles = $count - $paletteMatch.InputCount - [int]$paletteMatch.ExtraGrid
+        if ($extraTiles -gt 0) { $text += " Individual GIF backgrounds add $extraTiles distinct color(s)." }
+        $grid.Settings.GifDither.Enabled = $count -ge $limit
+        if ($batchSession.Active) {
+            $batchSession.SyncDither = $true
+            try { $grid.Settings.GifDither.SelectedItem = if ($count -lt $limit) { 'None' } else { $batchSession.Active.GifDither } }
+            finally { $batchSession.SyncDither = $false }
+        }
         if ($count -gt $limit) { $text += [Environment]::NewLine + "Above $limit colors. Dithering recommended." }
     }
     $colorNotice.Text = $text
@@ -327,7 +362,59 @@ function Update-GridColorNotice {
     }
 }
 
-function Get-BatchPaletteMatch($folder, $names) {
+function Get-GifBackground($folder,$name) {
+    $file = [IO.FileInfo](Join-Path $folder $name)
+    $stamp = "$($file.Length)/$($file.LastWriteTimeUtc.Ticks)"
+    $value = $gifBackgrounds[$file.FullName]
+    if (!$value -or $value.Stamp -ne $stamp) {
+        $enabled = $file.BaseName -match '([a-f0-9]{6})$'
+        $hex = if ($enabled) { $Matches[1].ToUpperInvariant() } else { 'FFFFFF' }
+        $value = @{ Enabled = $enabled; Hex = $hex; Stamp = $stamp }
+        $gifBackgrounds[$file.FullName] = $value
+    }
+    return $value
+}
+
+function Get-PaletteEntries($folder,$groups) {
+    $result = $null
+    foreach ($group in $groups) {
+        $entries = [Collections.Generic.HashSet[int]]::new()
+        foreach ($name in $group.Names) {
+            $entries.UnionWith((Get-GifPaletteInfo ([IO.FileInfo](Join-Path $folder $name))).Entries)
+        }
+        if ($null -eq $result) { $result = $entries } else { $result.IntersectWith($entries) }
+    }
+    $result | Sort-Object
+}
+
+function Select-PaletteColor($owner,$entries) {
+    if (!$entries.Count) {
+        [void][Windows.Forms.MessageBox]::Show($owner,'No input palette colors are shared by these grids.','Background color')
+        return
+    }
+    $dialog = New-Object Windows.Forms.Form
+    $dialog.Text = 'Choose an input palette color'; $dialog.StartPosition = 'CenterParent'; $dialog.ShowIcon = $false
+    $list = New-Object Windows.Forms.ListBox
+    $list.Dock = 'Fill'; $list.DrawMode = 'OwnerDrawFixed'; $list.ItemHeight = 25
+    foreach ($rgb in $entries) { [void]$list.Items.Add(('#{0:X6}' -f $rgb)) }
+    $list.Add_DrawItem({ param($sender,$e)
+        if ($e.Index -lt 0) { return }
+        $e.DrawBackground()
+        $label = $sender.Items[$e.Index]
+        $brush = [Drawing.SolidBrush]::new([Drawing.ColorTranslator]::FromHtml($label))
+        try { $e.Graphics.FillRectangle($brush,5,$e.Bounds.Top + 3,46,18) } finally { $brush.Dispose() }
+        [Windows.Forms.TextRenderer]::DrawText($e.Graphics,$label,$e.Font,[Drawing.Point]::new(58,$e.Bounds.Top + 4),$e.ForeColor)
+    })
+    $dialog.Controls.Add($list)
+    $list.Add_MouseClick({ if ($list.SelectedIndex -ge 0) { $dialog.DialogResult = 'OK' } }.GetNewClosure())
+    $ok = New-Object Windows.Forms.Button
+    $ok.Text = 'Use selected color'; $ok.Dock = 'Bottom'; $ok.DialogResult = 'OK'
+    $dialog.Controls.Add($ok); $dialog.AcceptButton = $ok
+    try { if ($dialog.ShowDialog($owner) -eq 'OK' -and $list.SelectedItem) { return $list.SelectedItem.Substring(1) } }
+    finally { $dialog.Dispose() }
+}
+
+function Get-BatchPaletteMatch($folder, $names, $background = $grid.Settings.Color.Text) {
     $largest = 0
     $local = $false
     $combined = [Collections.Generic.HashSet[int]]::new()
@@ -340,6 +427,13 @@ function Get-BatchPaletteMatch($folder, $names) {
             if ($info.Local) { $local = $true }
         }
         if ($largest) {
+            $match.InputCount = $combined.Count
+            $value = $background.TrimStart('#')
+            $match.ExtraGrid = $value -match '^[a-f0-9]{6}$' -and $combined.Add([Convert]::ToInt32($value,16))
+            foreach ($name in $names) {
+                $bg = Get-GifBackground $folder $name
+                if ($bg.Enabled) { [void]$combined.Add([Convert]::ToInt32($bg.Hex,16)) }
+            }
             $limit = $largest
             while ($limit -lt 256 -and $limit -lt $combined.Count) { $limit *= 2 }
             $match.Colors = $limit
@@ -354,12 +448,13 @@ function Get-BatchPaletteMatch($folder, $names) {
 
 function Show-BatchGifOptions($batch) {
     $batchSession.Active = $null
-    $encodingTopic.Text = if (!$individualGif.Checked) { 'GIF encoding - All grids' }
+    $encodingTopic.Text = if (!$individualGif.Checked) { 'Encoding and background - All grids' }
     elseif ($batch -and $previewCache.Batches.Count -gt 1) {
-        "GIF encoding - Grid $($previewCache.Selected + 1)"
+        "Encoding and background - Grid $($previewCache.Selected + 1)"
     } else { 'GIF encoding' }
     $choices = if (!$individualGif.Checked) { $batchSession.Shared }
                elseif ($batch) { $batch.Options } else { $batchDefaults }
+    $grid.Settings.Color.Text = $choices.Background
     foreach ($key in 'GifPalette','GifColorLimit','GifDither') {
         $box = $grid.Settings[$key]
         if ($choices[$key] -eq 'Auto') { $box.SelectedIndex = 0 }
@@ -370,9 +465,22 @@ function Show-BatchGifOptions($batch) {
             $batchSession.SharedMatch = Get-BatchPaletteMatch $previewCache.Folder @($previewCache.Batches | ForEach-Object { $_.Names })
         }
         $match = $batchSession.SharedMatch
+        if (!$match.ContainsKey('MissingBackground') -and $match.Count -and $previewCache.Batches.Count -gt 1) {
+            $rgb = [Convert]::ToInt32($choices.Background.TrimStart('#'),16)
+            $missing = 0
+            foreach ($group in $previewCache.Batches) {
+                $found = $false
+                foreach ($name in $group.Names) {
+                    if ((Get-GifPaletteInfo ([IO.FileInfo](Join-Path $previewCache.Folder $name))).Entries.Contains($rgb)) { $found = $true; break }
+                }
+                if (!$found) { $missing++ }
+            }
+            $match.MissingBackground = $missing
+        }
     } else {
         $match = Get-BatchPaletteMatch $previewCache.Folder $(if ($grid.Extension -eq '.gif') { $batch.Names })
     }
+    $paletteMatch.MissingBackground = 0
     foreach ($key in $match.Keys) { $paletteMatch[$key] = $match[$key] }
     foreach ($box in $grid.Settings.GifPalette,$grid.Settings.GifColorLimit) {
         $auto = $box.SelectedIndex -eq 0
@@ -385,7 +493,7 @@ function Show-BatchGifOptions($batch) {
         $box.Tag.Text = if ($auto) { $match.Hint } else { '' }
     }
     if ($choices -ne $batchDefaults) { $batchSession.Active = $choices }
-    $resetGif.Enabled = $grid.Extension -eq '.gif' -and $null -ne $batchSession.Active
+    $resetGif.Enabled = $null -ne $batchSession.Active
     Update-GridColorNotice
 }
 
@@ -447,7 +555,11 @@ function Get-GridBatches($panel, [string]$folder, [string]$output) {
             $batchSession.Options.Clear()
             $batchSession.Folder = $folder
         }
-        if (!$batchSession.Options.ContainsKey($key)) { $batchSession.Options[$key] = $batchDefaults.Clone() }
+        if (!$batchSession.Options.ContainsKey($key)) {
+            $previousIndex = [int]($start / $capacity)
+            $previous = if ($batchSession.Refresh -and $previewCache.Folder -eq $folder -and $previousIndex -lt $previewCache.Batches.Count) { $previewCache.Batches[$previousIndex] }
+            $batchSession.Options[$key] = if ($previous) { $previous.Options.Clone() } else { $batchDefaults.Clone() }
+        }
         @{ Names = $members; Options = $batchSession.Options[$key] }
     }
 }
@@ -517,7 +629,7 @@ function Show-GridGifSelection($panel, $owner) {
     }
 
     $selector = New-Object Windows.Forms.Form
-    $selector.Text = 'Select GIFs for the grid'
+    $selector.Text = 'Manage input GIFs'
     $selector.ShowIcon = $false
     $selector.ShowInTaskbar = $false
     $selector.StartPosition = 'CenterParent'
@@ -535,6 +647,57 @@ function Show-GridGifSelection($panel, $owner) {
     [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent', 100)))
     [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle('Absolute', 39)))
     $selector.Controls.Add($layout)
+    $editor = New-Object Windows.Forms.FlowLayoutPanel
+    $editor.Dock = 'Bottom'; $editor.Height = 70; $editor.Padding = '8,0,0,0'
+    $selector.Controls.Add($editor)
+    $backgroundCheck = New-Object Windows.Forms.CheckBox
+    $backgroundCheck.AutoSize = $true
+    $backgroundCheck.Text = 'Use individual background'
+    $editor.Controls.Add($backgroundCheck)
+    $draft = @{}
+    foreach ($name in $names) { $draft[$name] = (Get-GifBackground $folder $name).Clone() }
+    $backgroundCheck.Add_Click({
+        $draft[$names[$state.FocusedIndex]].Enabled = $backgroundCheck.Checked
+        $backgroundCheck.Parent.FindForm().Invalidate($true)
+    }.GetNewClosure())
+    $pickPalette = ${function:Select-PaletteColor}
+    $getEntries = ${function:Get-PaletteEntries}
+    $gridCapacity = [long]$panel.Settings.Rows.Text * [long]$panel.Settings.Columns.Text
+    foreach ($caption in 'Choose color...','From grid palette...','Set all: color...','Set all: shared palette...') {
+        $choice = New-Object Windows.Forms.Button
+        $choice.Text = $caption; $choice.AutoSize = $true
+        $editor.Controls.Add($choice)
+        $choice.Add_Click({ param($sender,$e)
+            $name = $names[$state.FocusedIndex]
+            $all = $sender.Text.StartsWith('Set all')
+            try {
+                if ($sender.Text -like '*palette*') {
+                    $included = @(for ($k=0; $k -lt $names.Count; $k++) { if ($state.Checked[$k] -or (!$all -and $names[$k] -eq $name)) { $names[$k] } })
+                    $groups = @(for ($k=0; $k -lt $included.Count; $k += $gridCapacity) {
+                        $last = [Math]::Min($k + $gridCapacity,$included.Count) - 1
+                        $members = @($included[$k..$last])
+                        if ($all -or $name -in $members) { @{ Names = $members } }
+                        if ($all -and !$panel.Settings.SplitIntoGrids.Checked) { break }
+                    })
+                    $hex = & $pickPalette $selector @(& $getEntries $folder $groups)
+                } else {
+                    $picker = New-Object Windows.Forms.ColorDialog
+                    $picker.FullOpen = $true
+                    $picker.Color = [Drawing.ColorTranslator]::FromHtml('#' + $draft[$name].Hex)
+                    try {
+                        if ($picker.ShowDialog($selector) -ne 'OK') { return }
+                        $hex = '{0:X2}{1:X2}{2:X2}' -f $picker.Color.R,$picker.Color.G,$picker.Color.B
+                    } finally { $picker.Dispose() }
+                }
+                if ($hex) {
+                    foreach ($key in $(if ($all) { $names } else { $name })) { $draft[$key].Enabled = $true; $draft[$key].Hex = $hex }
+                    $backgroundCheck.Checked = $true
+                    $backgroundCheck.Text = "Use individual background (#$hex)"
+                    $selector.Invalidate($true)
+                }
+            } catch { [void][Windows.Forms.MessageBox]::Show($selector,$_.Exception.Message,'Background color') }
+        }.GetNewClosure())
+    }
 
     $summary = New-Object Windows.Forms.Label
     $summary.Dock = 'Fill'
@@ -602,7 +765,12 @@ function Show-GridGifSelection($panel, $owner) {
     $refresh = {
         $count = 0
         foreach ($included in $state.Checked) { if ($included) { $count++ } }
-        $summary.Text = "$count of $($names.Count) GIFs selected. Shift-click to include a range."
+        $bg = $draft[$names[$state.FocusedIndex]]
+        $backgroundCheck.Checked = $bg.Enabled
+        $backgroundCheck.Text = "Use individual background (#$($bg.Hex))"
+        $summary.Text = "$count of $($names.Count) selected. Click a tile to edit its background. Shift-click to include a range."
+        $summary.AutoEllipsis = $true
+        $editor.AccessibleName = 'Background for ' + $names[$state.FocusedIndex]
         $files.AccessibleDescription = $summary.Text + ' ' + $names[$state.FocusedIndex]
         $files.Invalidate()
     }.GetNewClosure()
@@ -619,7 +787,9 @@ function Show-GridGifSelection($panel, $owner) {
         if ($index -ge 0 -and $index -lt $names.Count -and $eventArgs.Button -eq 'Left') {
             $state.FocusedIndex = $index
             $shift = ([Windows.Forms.Control]::ModifierKeys -band [Windows.Forms.Keys]::Shift) -ne 0
-            & $changeRow $state $index $shift
+            if ($shift -or (($eventArgs.X % $state.CellWidth) -lt 27 -and ($eventArgs.Y % $tileHeight) -lt 27)) {
+                & $changeRow $state $index $shift
+            }
             & $refresh
         }
     }.GetNewClosure())
@@ -688,6 +858,11 @@ function Show-GridGifSelection($panel, $owner) {
             $rect = [Drawing.Rectangle]::new($left, $top, $width, ($tileHeight - 8))
             $brush = if ($state.Checked[$index]) { [Drawing.SystemBrushes]::Window } else { [Drawing.SystemBrushes]::ControlLight }
             $graphics.FillRectangle($brush, $rect)
+            $bg = $draft[$names[$index]]
+            if ($bg.Enabled) {
+                $fill = [Drawing.SolidBrush]::new([Drawing.ColorTranslator]::FromHtml('#' + $bg.Hex))
+                try { $graphics.FillRectangle($fill,[int]($left + ($width-60)/2),($top+18),60,60) } finally { $fill.Dispose() }
+            }
             $border = if ($index -eq $state.FocusedIndex) { [Drawing.SystemPens]::Highlight } else { [Drawing.SystemPens]::ControlDark }
             $graphics.DrawRectangle($border, $rect)
             $flag = if ($state.Checked[$index]) { [Windows.Forms.ButtonState]::Checked } else { [Windows.Forms.ButtonState]::Normal }
@@ -743,6 +918,7 @@ function Show-GridGifSelection($panel, $owner) {
     $animation.Start()
     try {
         if ($selector.ShowDialog($owner) -ne 'OK') { return $false }
+        foreach ($name in $names) { $gifBackgrounds[(Join-Path $folder $name)] = $draft[$name] }
         $selection.Folder = $folder.TrimEnd('\')
         $selection.Excluded.Clear()
         for ($i = 0; $i -lt $names.Count; $i++) {
@@ -795,25 +971,67 @@ function Get-GridOuterExtra($settings, [int]$padding) {
     return 0
 }
 
+function Get-NativeFrame($item,$tick,$clock) {
+    $timing = $item.Timing
+    if ($timing.Nominal -and $clock % $timing.Nominal -eq 0) { return [int]([Math]::Floor($tick * $timing.Nominal / $clock) % $item.Frames) }
+    $position = [Math]::Floor($tick * 100 / $clock) % $timing.Period
+    $end = 0
+    for ($i = 0; $i -lt $timing.Frames; $i++) {
+        $end += $timing.Delays[$i]
+        if ($position -lt $end) { return $i }
+    }
+    return 0
+}
+
+function Get-NativeClock($timings) {
+    $clock = 1
+    foreach ($t in $timings) {
+        $clock = Get-GridCycle @($clock,$t.Clock)
+        # GIF timestamps are always representable at 100 ticks per second.
+        if ($clock -gt 100) { return 100 }
+    }
+    return $clock
+}
+
+function Set-NativePreviewRates($rates,$batch) {
+    if ($detect.Checked -and $batch.Clock) {
+        $rates.Source = $batch.Clock
+        if (!$grid.Settings.Interpolate.Checked) { $rates.Target = $batch.Clock }
+    }
+}
+
+function Get-TimingCycle($timings,$clock) {
+    Get-GridCycle @(foreach ($t in $timings) { [long]($t.Period * [long]$clock / 100) })
+}
+
 function Get-GridFrameRates($settings, [string]$extension) {
     $maximum = if ($extension -eq '.gif') { 100 } else { [int]::MaxValue }
-    $sourceRate = Get-Integer $settings.Fps 'Source FPS' 1 $maximum
+    $sourceRate = if ($settings.Detect.Checked -and $settings.NativeClock) { $settings.NativeClock }
+        elseif ($settings.ChosenRate -and $settings.ChosenText -eq $settings.Fps.Text) { $settings.ChosenRate }
+        else { Get-Integer $settings.Fps 'Source FPS' 1 $maximum }
     $targetRate = $sourceRate
     if ($settings.Interpolate.Checked) {
         $targetRate = Get-Integer $settings.InterpolationFps 'Target FPS' 1 $maximum
-        if ($targetRate -le $sourceRate) { throw 'Target FPS must be higher than Source FPS for interpolation.' }
+        if (!$settings.Detect.Checked -and $targetRate -le $sourceRate) { throw 'Target FPS must be higher than Source FPS for interpolation.' }
     }
-    return @{ Source = $sourceRate; Target = $targetRate }
+    $rates = @{ Source = $sourceRate; Target = $targetRate }
+    if (!$settings.Detect.Checked -and $settings.ChosenRate -and $settings.ChosenText -eq $settings.Fps.Text) {
+        $rates.Numerator = $settings.ChosenTiming.Frames * 100L
+        $rates.Denominator = $settings.ChosenTiming.Period
+    }
+    return $rates
 }
 
 function Get-GridFramePlan($rates, [long]$cycle) {
     if ($rates.Source -eq $rates.Target) { return @{ SourceFrames = $cycle; OutputFrames = $cycle } }
 
     # Repeat complete source loops until their duration is an integer number of output frames.
-    $divisor = $rates.Source / (Get-GreatestCommonDivisor $rates.Source $rates.Target)
+    $numerator = $rates.Source; $denominator = 1
+    if ($rates.Numerator) { $numerator = $rates.Numerator; $denominator = $rates.Denominator }
+    $divisor = $numerator / (Get-GreatestCommonDivisor $numerator ($rates.Target * $denominator))
     $loops = $divisor / (Get-GreatestCommonDivisor $divisor $cycle)
     $sourceFrames = [decimal]$cycle * [decimal]$loops
-    $outputFrames = $sourceFrames * $rates.Target / $rates.Source
+    $outputFrames = $sourceFrames * $rates.Target * $denominator / $numerator
     if ($outputFrames -gt [int]::MaxValue) { throw 'The interpolated shared loop exceeds the maximum supported frame count.' }
     return @{ SourceFrames = [long]$sourceFrames; OutputFrames = [long]$outputFrames }
 }
@@ -857,7 +1075,8 @@ function Get-Arguments($panel, [string]$source, [string]$target, [string]$filter
                 '-preset', 'slow', '-movflags', '+faststart', $target)
         }
         'grid' {
-            $color = Get-Color $settings.Color
+            [void](Get-Color $settings.Color)
+            $color = if ($batchOptions.Background) { Get-Color @{Text=$batchOptions.Background} } else { Get-Color $settings.Color }
             $size = Get-Integer $settings.Size 'GIF Size (px)' 1 10000
             $pad = Get-Integer $settings.Padding 'Padding (px)' 0 10000
             $exportGif = $panel.Extension -eq '.gif'
@@ -873,22 +1092,35 @@ function Get-Arguments($panel, [string]$source, [string]$target, [string]$filter
             $names = if ($gridNames) { $gridNames } else { @(Get-GridSelectedNames $panel $source $filterOutput ($columns * $rows)) }
             $names = @($names | Where-Object { $_ })
             if (-not $names.Count) { throw 'No GIFs are selected. Add GIFs to the folder or change the selection.' }
-            $frameCounts = @(foreach ($name in $names) {
-                try { (Get-GridGifInfo (Join-Path $source $name) $false).Frames }
+            $timings = @(foreach ($name in $names) {
+                try { (Get-GifPaletteInfo ([IO.FileInfo](Join-Path $source $name))).Timing }
                 catch { throw "Could not read GIF frames from $name." }
             })
-            $cycle = Get-GridCycle $frameCounts
+            $frameCounts = @($timings | ForEach-Object { $_.Frames })
+            if ($settings.Detect.Checked) {
+                $fps = Get-NativeClock $timings
+                $rates.Source = $fps
+                if (!$settings.Interpolate.Checked) { $rates.Target = $fps }
+                if ($exportGif -and $rates.Target -gt 100) { $rates.Target = 100 }
+                $cycle = Get-TimingCycle $timings $fps
+            } else { $cycle = Get-GridCycle $frameCounts }
             $plan = Get-GridFramePlan $rates $cycle
-            $sourceFrames = $plan.SourceFrames
-            if ($settings.Interpolate.Checked) { $sourceFrames += 3 }
-            $xPad = @("$pad", '(ow-iw)/2', "ow-iw-$pad")[$settings.Horizontal.Tag]
-            $yPad = @("$pad", '(oh-ih)/2', "oh-ih-$pad")[$settings.Vertical.Tag]
-            $tileFilter = "format=rgba,scale=${size}:${size}:flags=neighbor:force_original_aspect_ratio=decrease,pad=${tile}:${tile}:${xPad}:${yPad}:color=$color,setsar=1"
             $labels = for ($i = 0; $i -lt $names.Count; $i++) {
                 "[tile$i]"
             }
             $filters = for ($i = 0; $i -lt $names.Count; $i++) {
-                "[${i}:v]$tileFilter[tile$i]"
+                $bg = Get-GifBackground $source $names[$i]
+                $tileColor = if ($bg.Enabled) { '0x' + $bg.Hex } else { $color }
+                $x = @('0','(ow-iw)/2','ow-iw')[$settings.Horizontal.Tag]
+                $y = @('0','(oh-ih)/2','oh-ih')[$settings.Vertical.Tag]
+                $flatten = (Get-BackgroundFilter $tileColor).Replace('[fg]',"[fg$i]").Replace('[bg]',"[bg$i]").Replace('[base]',"[base$i]")
+                $tileFilter = "format=rgba,scale=${size}:${size}:flags=neighbor:force_original_aspect_ratio=decrease,pad=${size}:${size}:${x}:${y}:color=$tileColor,$flatten,setsar=1"
+                $method = $motionModes[$settings.InterpolationMethod.Text]
+                if ($settings.Interpolate.Checked -and $method -ne 'fps') {
+                    $side = [Math]::Max(32,$size)
+                    $tileFilter += ",format=yuv444p,pad=${side}:${side}:0:0,minterpolate=fps=$($rates.Target):${method}:scd=none,crop=${size}:${size}:0:0"
+                } else { $tileFilter += ",fps=fps=$($rates.Target):round=up" }
+                "[${i}:v]$tileFilter,pad=${tile}:${tile}:${pad}:${pad}:color=$color,trim=end_frame=$($plan.OutputFrames)[tile$i]"
             }
             $stack = ''
             $inputLabel = '[tile0]'
@@ -899,21 +1131,7 @@ function Get-Arguments($panel, [string]$source, [string]$target, [string]$filter
                 $stack = ($labels -join '') + "xstack=inputs=$($names.Count):layout=$($positions -join '|'):shortest=1:fill=$color[stack];"
                 $inputLabel = '[stack]'
             }
-            $background = Get-BackgroundFilter $color
-            $filter = ($filters -join ';') + ";${stack}${inputLabel}pad=${width}:${height}:${outerExtra}:${outerExtra}:color=$color,trim=end_frame=$sourceFrames,$background"
-            if ($settings.Interpolate.Checked) {
-                # Keep the look-ahead cyclic, including the transition back to the first frame.
-                $minWidth = [Math]::Max(32, $width)
-                $minHeight = [Math]::Max(32, $height)
-                $method = $motionModes[$settings.InterpolationMethod.Text]
-                if ($method -eq 'fps') {
-                    $filter += ",fps=fps=$($rates.Target):round=up"
-                } else {
-                    $filter += ",format=yuv444p,pad=$($minWidth):$($minHeight):0:0:color=$color,minterpolate=fps=$($rates.Target):${method}:scd=none,crop=$($width):$($height):0:0"
-                }
-                $filter += ",trim=end_frame=$($plan.OutputFrames)"
-            }
-            $filter += ",$tail,format=rgb24"
+            $filter = ($filters -join ';') + ";${stack}${inputLabel}pad=${width}:${height}:${outerExtra}:${outerExtra}:color=$color,$tail,format=rgb24"
             if ($exportGif) {
                 if (!$batchOptions) {
                     $batchOptions = @{}
@@ -922,23 +1140,27 @@ function Get-Arguments($panel, [string]$source, [string]$target, [string]$filter
                         $batchOptions[$key] = if ($key -ne 'GifDither' -and $box.SelectedIndex -eq 0) { 'Auto' } else { $box.Text }
                     }
                 }
+                $match = if ($sharedMatch) { $sharedMatch } else { Get-BatchPaletteMatch $source $names $color.Substring(2) }
                 $palette = $batchOptions.GifPalette
                 $maxColors = $batchOptions.GifColorLimit
                 if ($palette -eq 'Auto' -or $maxColors -eq 'Auto') {
-                    $match = if ($sharedMatch) { $sharedMatch } else { Get-BatchPaletteMatch $source $names }
                     if ($palette -eq 'Auto') { $palette = $match.Mode }
                     if ($maxColors -eq 'Auto') { $maxColors = $match.Colors }
                 }
                 $stats = $gifPalettes[$palette]
                 $perFrame = [int]($stats -eq 'single')
-                $dither = $gifDithers[$batchOptions.GifDither]
+                $dither = if ($match.Count -gt 0 -and $match.Count -lt [int]$maxColors) { 0 } else { $gifDithers[$batchOptions.GifDither] }
                 $filter += ",split[frames][colors];[colors]palettegen=stats_mode=${stats}:max_colors=${maxColors}:reserve_transparent=0[palette];[frames][palette]paletteuse=new=${perFrame}:dither=$dither[v]"
             } else {
                 $filter += '[v]'
             }
             for ($i = 0; $i -lt $names.Count; $i++) {
-                $repeats = [long][Math]::Ceiling($sourceFrames / $frameCounts[$i]) - 1
-                @('-ignore_loop', '1', '-stream_loop', "$repeats", '-r', "$fps", '-i', (Join-Path $source $names[$i]))
+                @('-ignore_loop','1','-min_delay','0','-default_delay','10','-stream_loop','-1')
+                if (!$settings.Detect.Checked) {
+                    $inputRate = if ($rates.Numerator) { "$($rates.Numerator)/$($rates.Denominator)" } else { [string]$fps }
+                    @('-r',$inputRate)
+                } elseif ($timings[$i].Nominal -and $fps % $timings[$i].Nominal -eq 0) { @('-r',"$($timings[$i].Nominal)") }
+                @('-i',(Join-Path $source $names[$i]))
             }
             @('-filter_complex', $filter, '-map', '[v]')
             if ($exportGif) {
@@ -1046,7 +1268,21 @@ function New-Panel($title, $mode, $sourceLabel, $extension) {
         $button.Dock = 'Fill'
         $layoutRow = $row * 2
         $table.Controls.Add($label, 0, $layoutRow)
-        $table.Controls.Add($field, 1, $layoutRow)
+        if ($mode -eq 'grid' -and $row -eq 0) {
+            $paths = New-Object Windows.Forms.TableLayoutPanel
+            $paths.Dock = 'Fill'; $paths.Margin = '0,0,0,0'; $paths.ColumnCount = 2
+            [void]$paths.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent',100))
+            [void]$paths.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Absolute',72))
+            $paths.Controls.Add($field,0,0)
+            $reload = New-Object Windows.Forms.Button
+            $reload.Text = 'Refresh'; $reload.Dock = 'Fill'
+            $reload.Add_Click({
+                $batchSession.Refresh = $true
+                try { Refresh-GridImages } finally { $batchSession.Refresh = $false }
+            })
+            $paths.Controls.Add($reload,1,0)
+            $table.Controls.Add($paths,1,$layoutRow)
+        } else { $table.Controls.Add($field, 1, $layoutRow) }
         $table.Controls.Add($button, 2, $layoutRow)
         $button.Add_Click({
             & $selectPath $panel ($row -eq 1)
@@ -1531,7 +1767,7 @@ function Start-Conversion($panel, [bool]$overwriteWithoutPrompt = $false) {
             $batches = @(Get-GridBatches $panel $source $target)
             $sharedMatch = $null
             if ($panel.Extension -eq '.gif' -and !$individualGif.Checked) {
-                $sharedMatch = Get-BatchPaletteMatch $source @($batches | ForEach-Object { $_.Names })
+                $sharedMatch = Get-BatchPaletteMatch $source @($batches | ForEach-Object { $_.Names }) $batchSession.Shared.Background
             }
         }
         $outputs = if ($numbered) {
@@ -1549,14 +1785,14 @@ function Start-Conversion($panel, [bool]$overwriteWithoutPrompt = $false) {
                 $final = Join-Path $targetDir $filename
                 Assert-OutputFilename $final
                 $staged = Join-Path $stagePath $filename
-                $options = if ($sharedMatch) { $batchSession.Shared } else { $batches[$index].Options }
+                $options = if (!$individualGif.Checked) { $batchSession.Shared } else { $batches[$index].Options }
                 $arguments = @(Get-Arguments $panel $source $staged $target $batches[$index].Names $options $sharedMatch)
                 @{ Staged = $staged; Target = $final; Info = (New-ConversionProcessInfo $arguments) }
             }
         } else {
             $staged = Join-Path $stagePath ([IO.Path]::GetFileName($target))
             if ($panel.Mode -eq 'grid' -and $batches.Count) {
-                $options = if ($sharedMatch) { $batchSession.Shared } else { $batches[0].Options }
+                $options = if (!$individualGif.Checked) { $batchSession.Shared } else { $batches[0].Options }
                 $arguments = @(Get-Arguments $panel $source $staged $target $batches[0].Names $options $sharedMatch)
             } else { $arguments = @(Get-Arguments $panel $source $staged $target) }
             @{ Staged = $staged; Target = $target; Info = (New-ConversionProcessInfo $arguments) }
@@ -1804,8 +2040,30 @@ if ($mode -eq 'grid') {
     $gridExtension = '.' + $startupSettings.output_format.ToLowerInvariant()
     $grid = New-Panel 'GIF Grid' 'grid' 'GIF folder' $gridExtension
     Add-Color $grid
+    $paletteButton = New-Object Windows.Forms.Button
+    $paletteButton.Text = 'Palette...'; $paletteButton.AutoSize = $true
+    $grid.Settings.Color.Parent.Controls.Add($paletteButton)
+    $paletteButton.Add_Click({
+        try {
+            $groups = if ($individualGif.Checked) { $previewCache.Batches[$previewCache.Selected] } else { $previewCache.Batches }
+            $value = Select-PaletteColor $form @(Get-PaletteEntries $previewCache.Folder $groups)
+            if ($value) { $grid.Settings.Color.Text = $value }
+        } catch { [void][Windows.Forms.MessageBox]::Show($form,$_.Exception.Message,'Background color') }
+    })
 
     Add-Setting $grid 'Fps' 'Source FPS' $startupSettings.fps 45
+    $detect = New-Object Windows.Forms.CheckBox
+    $detect.Text = 'From GIFs'; $detect.AutoSize = $true; $detect.Checked = $startupSettings.detect_source_fps
+    $grid.Settings.Detect = $detect
+    $grid.Settings.Fps.Parent.Controls.Add($detect)
+    $grid.Settings.Fps.Enabled = !$detect.Checked
+    $detect.Add_CheckedChanged({
+        $grid.Settings.Fps.Enabled = !$detect.Checked
+        if (!$detect.Checked -and $grid.Settings.Fps.Text -notmatch '^\d+$') {
+            $grid.Settings.Fps.Text = [string]$startupSettings.fps
+        }
+        Refresh-GridImages
+    })
     Add-Clone $grid
 
     $formatLabel = New-Object Windows.Forms.Label
@@ -1826,7 +2084,7 @@ if ($mode -eq 'grid') {
             if ($colorNotice) { Update-GridColorNotice }
             $grid.Settings.GifPalette.Enabled = $grid.Extension -eq '.gif'
             $grid.Settings.GifDither.Enabled = $grid.Extension -eq '.gif'
-            $individualGif.Enabled = $grid.Extension -eq '.gif'
+            $individualGif.Enabled = $true
             $resetGif.Enabled = $individualGif.Enabled -and $null -ne $batchSession.Active
             $grid.Settings.GifColorLimit.Enabled = $grid.Extension -eq '.gif'
             foreach ($choice in $grid.Settings.GifPalette,$grid.Settings.GifColorLimit) {
@@ -1845,7 +2103,8 @@ if ($mode -eq 'grid') {
     }
 
     $paletteCache = @{}
-    $batchDefaults = @{ Export = $true; GifPalette = $startupSettings.gif_palette; GifColorLimit = [string]$startupSettings.gif_color_limit; GifDither = $startupSettings.gif_dither }
+    $gifBackgrounds = @{}
+    $batchDefaults = @{ Background = $startupSettings.background_color; Export = $true; GifPalette = $startupSettings.gif_palette; GifColorLimit = [string]$startupSettings.gif_color_limit; GifDither = $startupSettings.gif_dither }
     $batchSession = @{ Folder = $null; Options = @{}; Active = $null; Shared = $batchDefaults.Clone(); SharedMatch = $null }
     $paletteMatch = @{ Count = 0; Colors = 256; Mode = 'Per frame'; Hint = 'Waiting for input GIFs' }
     foreach ($option in 'GifPalette','GifColorLimit','GifDither') {
@@ -1890,7 +2149,7 @@ if ($mode -eq 'grid') {
         $box.Name = $option
         $box.Add_SelectedIndexChanged({
             param($sender,$eventArgs)
-            if ($batchSession.Active -and $sender.SelectedIndex -ge 0) {
+            if (!$batchSession.SyncDither -and $batchSession.Active -and $sender.SelectedIndex -ge 0) {
                 $value = if ($sender.Name -ne 'GifDither' -and $sender.SelectedIndex -eq 0) { 'Auto' } else { [string]$sender.SelectedItem }
                 $batchSession.Active[$sender.Name] = $value
             }
@@ -1903,23 +2162,35 @@ if ($mode -eq 'grid') {
     $general.FlowDirection = 'TopDown'
     New-ExportTopic $general 'Output' @($cells[0],$cells[3])
     New-ExportTopic $general 'Animation timing' @($cells[1],$cells[2])
-    $general.Controls[1].Width = $general.Controls[0].Width
+    $timingTopic = $general.Controls[1]
+    $timingTopic.Width = [Math]::Max($general.Controls[0].Width,$timingTopic.Width)
+    $rateList = New-Object Windows.Forms.FlowLayoutPanel
+    $rateList.Location = [Drawing.Point]::new(4,$timingTopic.Height)
+    $rateList.Width = $timingTopic.Width - 8; $rateList.Height = 46
+    $rateList.Visible = $false
+    $rateList.WrapContents = $false; $rateList.AutoScroll = $true
+    $timingTopic.Controls.Add($rateList)
     New-ExportTopic $grid.Options 'GIF encoding' @($cells[4],$cells[5],$cells[6])
     $encodingTopic = $cells[6].Parent
     $individualGif = New-Object Windows.Forms.CheckBox
     $individualGif.Text = 'Edit each grid separately'
     $individualGif.AutoSize = $true
-    $individualGif.Location = [Drawing.Point]::new(6,($encodingTopic.Height + 2))
+    $scopeRow = New-Object Windows.Forms.FlowLayoutPanel
+    $scopeRow.Location = [Drawing.Point]::new(4,$encodingTopic.Height)
+    $scopeRow.AutoSize = $true
+    $scopeRow.WrapContents = $false
+    $encodingTopic.Controls.Add($scopeRow)
     $individualGif.Checked = $startupSettings.individual_gif_settings
-    $individualGif.Enabled = $grid.Extension -eq '.gif'
-    $encodingTopic.Controls.Add($individualGif)
+    $individualGif.Enabled = $true
+    $scopeRow.Controls.Add($individualGif)
     $resetGif = New-Object Windows.Forms.Button
     $resetGif.Text = 'Reset to defaults'
     $resetGif.AutoSize = $true
     $resetGif.Location = [Drawing.Point]::new(($individualGif.Right + 5),($encodingTopic.Height - 2))
-    $encodingTopic.Controls.Add($resetGif)
-    $encodingTopic.Width = [Math]::Max($encodingTopic.Width,$resetGif.Right + 5)
-    $encodingTopic.Height = $resetGif.Bottom + 5
+    $scopeRow.Controls.Add($resetGif)
+    $scopeRow.PerformLayout()
+    $encodingTopic.Width = [Math]::Max($encodingTopic.Width,$scopeRow.PreferredSize.Width + 10)
+    $encodingTopic.Height = $scopeRow.Top + $scopeRow.PreferredSize.Height + 5
     $resetGif.Enabled = $false
     $individualGif.Add_CheckedChanged({
         $batch = if ($previewCache.Batches.Count) { $previewCache.Batches[$previewCache.Selected] }
@@ -1928,8 +2199,11 @@ if ($mode -eq 'grid') {
     $resetGif.Add_Click({
         if (!$batchSession.Active) { return }
         foreach ($key in 'GifPalette','GifColorLimit','GifDither') { $batchSession.Active[$key] = $batchDefaults[$key] }
+        $batchSession.Active.Background = $batchDefaults.Background
+        $batchSession.SharedMatch = $null
         $batch = if ($previewCache.Batches.Count) { $previewCache.Batches[$previewCache.Selected] }
         Show-BatchGifOptions $batch
+        $preview.Invalidate(); $smallPreviews.Invalidate()
     })
     $colorNotice = New-Object Windows.Forms.Label
     $colorNotice.Location = [Drawing.Point]::new(6,($encodingTopic.Height - 2))
@@ -2134,7 +2408,7 @@ if ($mode -eq 'grid') {
         Excluded = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     }
     $selectGifs = New-Object Windows.Forms.Button
-    $selectGifs.Text = 'Select GIFs...'
+    $selectGifs.Text = 'Manage input GIFs...'
     $selectGifs.AutoSize = $true
     $selectGifs.Margin = '4,5,4,0'
     $selectionRow = New-OptionGroup $layoutOptions
@@ -2189,6 +2463,17 @@ if ($mode -eq 'grid') {
     $dockButton.Dock = 'Right'
     $dockButton.Width = 120
     $previewBar.Controls.Add($dockButton)
+    foreach ($caption in 'Clear selection','Select all') {
+        $bulk = New-Object Windows.Forms.Button
+        $bulk.Text = $caption
+        $bulk.AutoSize = $true
+        $bulk.Dock = 'Left'
+        $bulk.Add_Click({ param($sender,$e)
+            foreach ($batch in $previewCache.Batches) { $batch.Options.Export = $sender.Text -eq 'Select all' }
+            $smallPreviews.Invalidate()
+        })
+        $previewBar.Controls.Add($bulk)
+    }
     $previewGroup.Controls.Add($previewBar)
     $workspaceSplit.Panel2.Controls.Add($previewGroup)
 
@@ -2204,14 +2489,27 @@ if ($mode -eq 'grid') {
         $workspaceSplit.Panel2.Controls.Add($previewGroup)
         $dockButton.Text = 'Undock preview'
         $previewWindow.Hide()
+        if ($previewWindow.Tag) {
+            $form.Bounds = $previewWindow.Tag.Bounds
+            $form.WindowState = $previewWindow.Tag.State
+            $workspaceSplit.SplitterDistance = $previewWindow.Tag.Distance
+        }
         $form.Activate()
         Update-OptionLayout
     }
     $dockButton.Add_Click({
         if ($previewWindow.Visible) { Restore-DockedPreview; return }
+        $previewWindow.Tag = @{ Bounds = $form.Bounds; State = $form.WindowState; Distance = $workspaceSplit.SplitterDistance }
         $previewWindow.Controls.Add($previewGroup)
         $workspaceSplit.Panel2Collapsed = $true
         $dockButton.Text = 'Dock preview'
+        if ($form.WindowState -ne 'Normal') { $previewWindow.Tag.Bounds = $form.RestoreBounds; $form.WindowState = 'Normal' }
+        $area = [Windows.Forms.Screen]::FromControl($form).WorkingArea
+        $form.Width = [Math]::Min($area.Width,[Math]::Max($form.MinimumSize.Width,$general.PreferredSize.Width + $encodingTopic.Width + 230))
+        Update-OptionLayout
+        $form.Height = [Math]::Min($area.Height,$container.Height + $form.Height - $gridViewport.ClientSize.Height + 4)
+        $form.Top = [Math]::Max($area.Top,[Math]::Min($form.Top,$area.Bottom - $form.Height))
+        $form.Left = [Math]::Max($area.Left,[Math]::Min($form.Left,$area.Right - $form.Width))
         $previewWindow.Show($form)
         Update-OptionLayout
     })
@@ -2315,6 +2613,9 @@ if ($mode -eq 'grid') {
             for ($batchIndex = $firstBatch; $batchIndex -lt $previewCache.Batches.Count -and $cardTop -lt $canvas.ClientSize.Height; $batchIndex++) {
                 $batch = $previewCache.Batches[$batchIndex]
                 $names = $batch.Names
+                Set-NativePreviewRates $rates $batch
+                $elapsedFrame = [long][Math]::Floor($previewClock.Elapsed.TotalSeconds * $rates.Target)
+                $brush.Color = if ($individualGif.Checked) { [Drawing.ColorTranslator]::FromHtml('#' + $batch.Options.Background.TrimStart('#')) } else { $color }
                 $label = 'Grid ' + (Format-GridNumber ($batchIndex + 1) $previewCache.Batches.Count)
                 $cardInk = $ink
                 if ($batchIndex -eq $previewCache.Selected) {
@@ -2333,7 +2634,7 @@ if ($mode -eq 'grid') {
                     if (-not $batch.ContainsKey('Cycle')) {
                         $frameCounts = @(foreach ($name in $names) {
                             $sourceImage = Get-GridMiniature $name
-                            if ($sourceImage) { $sourceImage.Frames }
+                            if ($sourceImage) { if ($detect.Checked) { [long]($sourceImage.Timing.Period * $rates.Source / 100) } else { $sourceImage.Frames } }
                         })
                         try { $batch.Cycle = Get-GridCycle $frameCounts }
                         catch { $batch.Cycle = 1 }
@@ -2346,7 +2647,7 @@ if ($mode -eq 'grid') {
                         $item = Get-GridMiniature $names[$i]
                         if (-not $item) { continue }
                         try {
-                            $frame = [int]($frameInBatch % $item.Frames)
+                            $frame = if ($detect.Checked) { Get-NativeFrame $item $frameInBatch $rates.Source } else { [int]($frameInBatch % $item.Frames) }
                             if ($item.Frame -ne $frame) {
                                 [void]$item.Image.SelectActiveFrame([Drawing.Imaging.FrameDimension]::Time, $frame)
                                 $item.Frame = $frame
@@ -2363,6 +2664,11 @@ if ($mode -eq 'grid') {
                         $dy = [Math]::Floor(($size - $h) * $settings.Vertical.Tag / 2)
                         $gifLeft = $extra + ($i % $columns) * $tile + $pad + $dx
                         $gifTop = $extra + [Math]::Floor($i / $columns) * $tile + $pad + $dy
+                        $custom = $gifBackgrounds[(Join-Path $previewCache.Folder $names[$i])]
+                        if ($custom.Enabled) {
+                            $fill = [Drawing.SolidBrush]::new([Drawing.ColorTranslator]::FromHtml('#' + $custom.Hex))
+                            try { $graphics.FillRectangle($fill,[single]($left+($gifLeft-$dx)*$scale),[single]($top+($gifTop-$dy)*$scale),[single]($size*$scale),[single]($size*$scale)) } finally { $fill.Dispose() }
+                        }
                         $graphics.DrawImage($item.Image, [single]($left + $gifLeft * $scale), [single]($top + $gifTop * $scale),
                             [single]($w * $scale), [single]($h * $scale))
                     }
@@ -2439,13 +2745,21 @@ if ($mode -eq 'grid') {
             $previewCache.Batches[$index].Names
         }
         $names = @($names | Where-Object { $_ })
-        if (($names -join '|') -cne ($previewCache.Names -join '|')) {
-            Clear-GridImages
-            $previewCache.Names = $names
-            $previewCache.Items = @(foreach ($name in $names) {
-                try { Get-GridGifInfo (Join-Path $previewCache.Folder $name) $true }
-                catch { $null }
+        $signatures = @(foreach ($name in $names) {
+            $file = [IO.FileInfo](Join-Path $previewCache.Folder $name)
+            "$name/$($file.Length)/$($file.LastWriteTimeUtc.Ticks)"
+        })
+        if (($signatures -join '|') -cne ($previewCache.ImageKeys -join '|')) {
+            $previous = @{}
+            for ($i=0; $i -lt $previewCache.Items.Count; $i++) { $previous[$previewCache.ImageKeys[$i]] = $previewCache.Items[$i] }
+            $previewCache.Items = @(for ($i=0; $i -lt $names.Count; $i++) {
+                $key = $signatures[$i]
+                if ($previous[$key]) { $previous[$key]; $previous.Remove($key) }
+                else { try { Get-GridGifInfo (Join-Path $previewCache.Folder $names[$i]) $true } catch { $null } }
             })
+            foreach ($item in $previous.Values) { Close-GifSelectionImage $item }
+            $previewCache.ImageKeys = $signatures
+            $previewCache.Names = $names
         }
         $previewCache.Error = $previewCache.SourceError
         $previewCache.Cycle = 0
@@ -2454,7 +2768,7 @@ if ($mode -eq 'grid') {
             if ($counts.Count -ne $names.Count) {
                 $previewCache.Error = 'At least one selected GIF could not be decoded.'
             } else {
-                try { $previewCache.Cycle = Get-GridCycle $counts }
+                try { $previewCache.Cycle = if ($detect.Checked) { Get-TimingCycle @($previewCache.Items | ForEach-Object { $_.Timing }) $batch.Clock } else { Get-GridCycle $counts } }
                 catch { $previewCache.Error = $_.Exception.Message }
             }
         }
@@ -2495,13 +2809,14 @@ if ($mode -eq 'grid') {
                     if ($outputPath -and -not [IO.Path]::HasExtension($outputPath)) { $outputPath += $grid.Extension }
                     $batches = @(Get-GridBatches $grid $folder $outputPath)
                     if (-not $batches.Count -and ($grid.Settings.GifSelection.Folder -eq $folder.TrimEnd('\') -and $grid.Settings.GifSelection.Excluded.Count)) {
-                        $previewCache.SourceError = 'No GIFs selected. Use Select GIFs to include files.'
+                        $previewCache.SourceError = 'No GIFs selected. Use Manage input GIFs to include files.'
                     }
                 }
             }
         } catch { $previewCache.SourceError = $_.Exception.Message }
         $folderChanged = $previewCache.Folder -ne $folder
         if ($folderChanged) {
+            $previewCache.ImageKeys = @()
             $paletteCache.Clear()
             if (!$batches.Count) {
                 $batchSession.Options.Clear()
@@ -2514,15 +2829,65 @@ if ($mode -eq 'grid') {
             $previewCache.Names = @()
             $previewCache.Folder = $folder
         }
+        foreach ($key in @($previewCache.Miniatures.Keys)) {
+            $item = $previewCache.Miniatures[$key]
+            $file = [IO.FileInfo](Join-Path $folder $key)
+            if (!$item -or !$file.Exists -or $item.Stamp -ne $file.LastWriteTimeUtc.Ticks -or $item.Length -ne $file.Length) {
+                Close-GifSelectionImage $item
+                $previewCache.Miniatures.Remove($key)
+            }
+        }
         $newSignature = ($batches | ForEach-Object { $_.Names -join '|' }) -join '||'
         if ($folderChanged -or $previewCache.BatchSignature -cne $newSignature) {
-            Clear-GridMiniatures
+            if ($folderChanged) { Clear-GridMiniatures }
             $previewCache.BatchSignature = $newSignature
             $previewCache.Selected = 0
             $smallScroll.Value = 0
             $sidebarScroll.Target = 0
         }
         $previewCache.Batches = $batches
+        try {
+            $timings = @(foreach ($group in $batches) {
+                $groupTiming = @(foreach ($name in $group.Names) {
+                    [void](Get-GifBackground $folder $name)
+                    (Get-GifPaletteInfo ([IO.FileInfo](Join-Path $folder $name))).Timing
+                })
+                $group.Clock = Get-NativeClock $groupTiming
+                $groupTiming
+            })
+            $ratesFound = @($timings | ForEach-Object { $_.Rate } | Sort-Object -Unique)
+            if (!$detect.Checked -and $grid.Settings.ChosenRate -and $grid.Settings.ChosenRate -notin $ratesFound) {
+                $grid.Settings.ChosenRate = $null
+            }
+            $grid.Settings.NativeClock = if ($timings.Count) { Get-NativeClock $timings }
+            if ($detect.Checked) {
+                $grid.Settings.Fps.Text = if ($ratesFound.Count -eq 1) { '{0:0.###}' -f $ratesFound[0] }
+                    elseif ($ratesFound.Count) { [string]$grid.Settings.NativeClock } else { [string]$startupSettings.fps }
+            }
+            if ($rateList.Tag -ne ($ratesFound -join '|')) {
+                foreach ($button in @($rateList.Controls)) { $button.Dispose() }
+                $rateList.Tag = $ratesFound -join '|'
+                if ($ratesFound.Count -gt 1) {
+                    foreach ($rate in @('Keep original timing') + $ratesFound) {
+                        $button = New-Object Windows.Forms.Button
+                        $button.AutoSize = $true; $button.Tag = if ($rate -is [string]) { $rate } else { $timings | Where-Object { $_.Rate -eq $rate } | Select-Object -First 1 }
+                        $button.Text = if ($rate -is [string]) { $rate } else { '{0:0.###} FPS' -f $rate }
+                        $button.Add_Click({ param($sender,$e)
+                            if ($sender.Tag -is [string]) { $detect.Checked = $true; return }
+                            $detect.Checked = $false
+                            $grid.Settings.ChosenTiming = $sender.Tag
+                            $grid.Settings.ChosenRate = $sender.Tag.Rate
+                            $grid.Settings.ChosenText = '{0:0.###}' -f $sender.Tag.Rate
+                            $grid.Settings.Fps.Text = $grid.Settings.ChosenText
+                        })
+                        $rateList.Controls.Add($button)
+                    }
+                }
+                $rateList.Visible = $ratesFound.Count -gt 1
+                $timingTopic.Height = $rateList.Top + $(if ($ratesFound.Count -gt 1) { $rateList.Height } else { 0 })
+                Update-OptionLayout
+            }
+        } catch { $previewCache.SourceError = $_.Exception.Message }
         $batchSession.SharedMatch = $null
         Set-MainGridPreview ([Math]::Min($previewCache.Selected, [Math]::Max(0, $batches.Count - 1)))
         Update-GridPreviewSidebar
@@ -2634,6 +2999,7 @@ if ($mode -eq 'grid') {
         if ($previewCache.Cycle) {
             try {
                 $rates = Get-GridFrameRates $settings $grid.Extension
+                Set-NativePreviewRates $rates $previewCache.Batches[$previewCache.Selected]
                 $plan = Get-GridFramePlan $rates $previewCache.Cycle
                 $copies = if ($grid.Check.Checked) { Get-Integer $settings.Clone 'Frame copies' 0 2147483647 } else { 0 }
                 $total = $plan.OutputFrames + $copies
@@ -2796,7 +3162,12 @@ if ($mode -eq 'grid') {
                 $index = $row * $columns + $column
                 $item = if ($index -lt $previewCache.Items.Count) { $previewCache.Items[$index] }
                 if ($item -and $inner -ge 5) {
-                    $frame = [int]($videoFrame % $item.Frames)
+                    $custom = $gifBackgrounds[(Join-Path $previewCache.Folder $previewCache.Names[$index])]
+                    if ($custom.Enabled) {
+                        $fill = [Drawing.SolidBrush]::new([Drawing.ColorTranslator]::FromHtml('#' + $custom.Hex))
+                        try { $graphics.FillRectangle($fill,[single]($left+$inset),[single]($top+$inset),[single]$inner,[single]$inner) } finally { $fill.Dispose() }
+                    }
+                    $frame = if ($detect.Checked) { Get-NativeFrame $item $videoFrame $rates.Source } else { [int]($videoFrame % $item.Frames) }
                     if ($item.Frame -ne $frame) {
                         [void]$item.Image.SelectActiveFrame([Drawing.Imaging.FrameDimension]::Time, $frame)
                         $item.Frame = $frame
@@ -2830,7 +3201,14 @@ if ($mode -eq 'grid') {
 
     $preview.Add_Paint({ param($sender, $eventArgs) Paint-GridPreview $sender $eventArgs.Graphics })
     $preview.Add_SizeChanged({ $preview.Invalidate() })
-    $grid.Settings.Color.Add_TextChanged({ $preview.Invalidate(); $smallPreviews.Invalidate() })
+    $grid.Settings.Color.Add_TextChanged({
+        if ($batchSession.Active -and $grid.Settings.Color.Text -match '^#?[0-9a-f]{6}$') {
+            $batchSession.Active.Background = $grid.Settings.Color.Text
+            $batchSession.SharedMatch = $null
+            Show-BatchGifOptions $previewCache.Batches[$previewCache.Selected]
+        }
+        $preview.Invalidate(); $smallPreviews.Invalidate()
+    })
     $splitIntoGrids.Add_CheckedChanged({
         $keepGridNumbers.Enabled = $splitIntoGrids.Checked
         $gridHint.Text = if ($splitIntoGrids.Checked) { 'Sorted by filename (A to Z). Outputs are numbered. The last grid can have empty slots.' }
@@ -2989,6 +3367,14 @@ function Update-OptionLayout {
                     $container.RowStyles[$container.GetRow($pane.Group)].Height = $height
                 }
             } finally { $container.ResumeLayout($true) }
+        }
+        if ($mode -eq 'grid' -and $workspaceSplit.Panel2Collapsed -and $form.WindowState -eq 'Normal' -and !$layoutState.Resizing) {
+            $needed = $container.Height + $form.Height - $gridViewport.ClientSize.Height + 4
+            $available = [Windows.Forms.Screen]::FromControl($form).WorkingArea
+            if ($gridViewport.ClientSize.Height -lt $container.Height -and $form.Height -lt $available.Height) {
+                $form.Height = [Math]::Min($available.Height,$needed)
+                $form.Top = [Math]::Max($available.Top,[Math]::Min($form.Top,$available.Bottom-$form.Height))
+            }
         }
     } finally { $layoutState.Updating = $false }
 }

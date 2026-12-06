@@ -9,7 +9,7 @@ Windows tools for extracting animation frames, converting PNG sequences or GIFs 
 3. Extract `bin\ffmpeg.exe` from that archive and place it beside `animation_tools.bat`. Keep `env.yaml` beside the batch file if the version includes it.
 4. Double-click `animation_tools.bat`. You can also drop a supported input file onto it.
 
-Start the latest release with [animation_tools.bat](0.9/animation_tools.bat). Run the batch file from an older version folder to use that release and its settings. The [cumulative changelog](0.9/CHANGELOG.md) covers the project from the first combined interface onward.
+Start the latest release with [animation_tools.bat](0.10/animation_tools.bat). Run the batch file from an older version folder to use that release and its settings. The [cumulative changelog](0.10/CHANGELOG.md) covers the project from the first combined interface onward.
 
 | Version | Berlin time | Main change | Source |
 |---|---|---|---|
@@ -22,8 +22,15 @@ Start the latest release with [animation_tools.bat](0.9/animation_tools.bat). Ru
 | [0.7](0.7/CHANGELOG.md) | 2026-12-06 12:25:30 | Dockable preview and GIF settings | Original snapshot immediately before the archive was created |
 | [0.8](0.8/CHANGELOG.md) | 2026-12-06 16:02:56 | Versioned project archive | First release numbered at publication |
 | [0.9](0.9/CHANGELOG.md) | 2026-12-06 16:11:27 | English documentation, archive texts and release tools | Published release |
+| [0.10](0.10/CHANGELOG.md) | 2026-12-06 16:41:32 | Native GIF timing, palette-aware backgrounds and input management | Release snapshot |
 
 Historical timestamps come from the surviving files. Where an intermediate batch file was unavailable, the changelog identifies the test or preview that records the change. Versions 0.1–0.4 store their defaults in the batch file. The archived YAML files for 0.5 and 0.6 were generated from those versions’ embedded defaults.
+
+## Grid timing and backgrounds
+
+Leave **From GIFs** checked to preserve input timing. When rates differ, choose **Keep original timing** to synchronize complete loops, or click a detected rate to apply it to every GIF. Clear **From GIFs** to enter a rate manually. With three frames at 6 FPS and two at 4 FPS, one shared loop lasts half a second and contains six frames at 12 FPS. **Interpolate frames** applies the selected method to each input at the target FPS.
+
+Use **Palette...** beside **Background Color** to choose a color already present in every grid. Enable **Edit each grid separately** to choose from the selected grid instead. **Manage input GIFs...** lets you click a tile to edit its square background. A six-digit hexadecimal suffix such as `walk_FFA040.gif` enables that color automatically. Clear the individual background checkbox to use the grid background. After renaming or replacing files, click **Refresh**.
 
 ## Shared FFmpeg executable
 
@@ -32,7 +39,7 @@ Each version folder contains an NTFS hard link named `ffmpeg.exe` pointing to th
 Copying or unpacking version folders can create separate copies. To restore a missing link on a new NTFS volume, put one copy of FFmpeg in the project root, then run the following command for the appropriate version. Editing the executable through any hard link changes the file used by every linked version.
 
 ```powershell
-New-Item -ItemType HardLink -Path .\0.9\ffmpeg.exe -Target (Resolve-Path .\ffmpeg.exe)
+New-Item -ItemType HardLink -Path .\0.10\ffmpeg.exe -Target (Resolve-Path .\ffmpeg.exe)
 ```
 
 ## Create a release
