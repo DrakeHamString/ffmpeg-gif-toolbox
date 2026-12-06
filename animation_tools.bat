@@ -5,6 +5,7 @@ set "ANIM_GUI_DROP=%~1"
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -STA -Command "$source=[IO.File]::ReadAllText($env:ANIM_GUI_SCRIPT); try { & ([scriptblock]::Create(($source -split '(?m)^# POWERSHELL\r?$',2)[1])) } catch { Add-Type -AssemblyName System.Windows.Forms; [void][Windows.Forms.MessageBox]::Show($_.Exception.Message,'Animation Tools') }"
 exit /b
 # POWERSHELL
+
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -61,11 +62,54 @@ public static class GifNameOrder
     $names
 }
 
+function Get-GridGifInfo([string]$path, [bool]$keepImage) {
+    $stream = [IO.File]::Open($path, 'Open', 'Read', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    $image = $null
+    $retained = $false
+    try {
+        $image = [Drawing.Image]::FromStream($stream)
+        if ($image.RawFormat.Guid -ne [Drawing.Imaging.ImageFormat]::Gif.Guid) { throw "Not a GIF: $path" }
+        $frames = $image.GetFrameCount([Drawing.Imaging.FrameDimension]::Time)
+        if ($frames -lt 1) { throw "No GIF frames in $path." }
+        $info = @{ Frames = $frames; Width = $image.Width; Height = $image.Height }
+        if ($keepImage) {
+            $info.Image = $image
+            $info.Stream = $stream
+            $info.Frame = 0
+            $retained = $true
+        }
+        return $info
+    } finally {
+        if (-not $retained) {
+            if ($image) { $image.Dispose() }
+            $stream.Dispose()
+        }
+    }
+}
+
+function Get-GreatestCommonDivisor([long]$a, [long]$b) {
+    while ($b -ne 0) {
+        $remainder = $a % $b
+        $a = $b
+        $b = $remainder
+    }
+    return $a
+}
+
+function Get-GridCycle($frameCounts) {
+    $cycle = [long]1
+    foreach ($frames in $frameCounts) {
+        $cycle = [long]($cycle / (Get-GreatestCommonDivisor $cycle $frames)) * $frames
+        if ($cycle -gt [int]::MaxValue) { throw 'The shared loop exceeds the maximum supported frame count.' }
+    }
+    return $cycle
+}
+
 function Get-Arguments($panel, [string]$source, [string]$target) {
     $settings = $panel.Settings
     $clone = 0
     if ($panel.Check -and $panel.Check.Checked) {
-        $clone = Get-Integer $settings.Clone 'Frame copies' 1 2147483647
+        $clone = Get-Integer $settings.Clone 'Frame copies' 0 2147483647
     }
     $tail = "tpad=stop=${clone}:stop_mode=clone"
     switch ($panel.Mode) {
@@ -85,9 +129,9 @@ function Get-Arguments($panel, [string]$source, [string]$target) {
             $size = Get-Integer $settings.Size 'Output size (px)' 2 32766
             if ($size % 2) { throw 'Output size must be an even number for MP4.' }
             $fps = Get-Integer $settings.Fps 'Frames per second' 1 2147483647
-            $border = Get-Integer $settings.Border 'Border percentage' 0 100
+            $padding = Get-Integer $settings.Padding 'Padding percentage' 0 100
             # Keep rectangular inputs centered without stretching them to a square.
-            $side = "max(iw,ih)+2*floor(min(iw,ih)*$border/100+0.5)"
+            $side = "max(iw,ih)+2*floor(min(iw,ih)*$padding/100+0.5)"
             $name = [IO.Path]::GetFileNameWithoutExtension($source)
             if ($name -notmatch '^(.*?)([0-9]+)$') {
                 throw 'Select the first numbered PNG in the sequence, such as animation_0001.png.'
@@ -110,16 +154,22 @@ function Get-Arguments($panel, [string]$source, [string]$target) {
         'grid' {
             $color = Get-Color $settings.Color
             $size = Get-Integer $settings.Size 'Tile size (px)' 1 10000
-            $pad = Get-Integer $settings.Padding 'Border (px)' 0 10000
+            $pad = Get-Integer $settings.Padding 'Padding (px)' 0 10000
             $fps = Get-Integer $settings.Fps 'Frames per second' 1 2147483647
-            $columns = [int]$settings.Columns.SelectedItem
-            $rows = [int]$settings.Rows.SelectedItem
+            $columns = Get-Integer $settings.Columns 'Columns' 1 2147483647
+            $rows = Get-Integer $settings.Rows 'Rows' 1 2147483647
+            $tile = $size + 2 * $pad
+            $width = [long]$columns * $tile
+            $height = [long]$rows * $tile
+            if ($width -gt 32767 -or $height -gt 32767) { throw 'Output width and height must each be 32,767 px or less.' }
             $names = @(Get-SortedGifNames $source | Select-Object -First ($columns * $rows))
             if (-not $names.Count) { throw 'The folder must contain at least one GIF.' }
-            $tile = $size + 2 * $pad
-            $width = $columns * $tile
-            $height = $rows * $tile
-            $tileFilter = "format=rgba,scale=${size}:${size}:flags=neighbor,pad=${tile}:${tile}:${pad}:${pad}:color=$color,setsar=1"
+            $frameCounts = @(foreach ($name in $names) {
+                try { (Get-GridGifInfo (Join-Path $source $name) $false).Frames }
+                catch { throw "Could not read GIF frames from $name." }
+            })
+            $cycle = Get-GridCycle $frameCounts
+            $tileFilter = "format=rgba,scale=${size}:${size}:flags=neighbor:force_original_aspect_ratio=decrease,pad=${tile}:${tile}:(ow-iw)/2:oh-ih-${pad}:color=$color,setsar=1"
             $labels = for ($i = 0; $i -lt $names.Count; $i++) {
                 "[tile$i]"
             }
@@ -136,9 +186,10 @@ function Get-Arguments($panel, [string]$source, [string]$target) {
                 $inputLabel = '[stack]'
             }
             $background = Get-BackgroundFilter $color
-            $filter = ($filters -join ';') + ";${stack}${inputLabel}pad=${width}:${height}:0:0:color=$color,$background,$tail,format=rgb24[v]"
-            foreach ($name in $names) {
-                @('-r', "$fps", '-i', (Join-Path $source $name))
+            $filter = ($filters -join ';') + ";${stack}${inputLabel}pad=${width}:${height}:0:0:color=$color,trim=end_frame=$cycle,$background,$tail,format=rgb24[v]"
+            for ($i = 0; $i -lt $names.Count; $i++) {
+                $repeats = [long]($cycle / $frameCounts[$i]) - 1
+                @('-ignore_loop', '1', '-stream_loop', "$repeats", '-r', "$fps", '-i', (Join-Path $source $names[$i]))
             }
             @('-filter_complex', $filter, '-map', '[v]', '-c:v', 'libx264rgb', '-crf', '0',
                 '-preset', 'slow', '-movflags', '+faststart', $target)
@@ -298,7 +349,20 @@ function New-OptionCell($parent, $caption) {
     return (New-OptionGroup $cell)
 }
 
+function Add-UnitLabel($inputRow, [string]$unit) {
+    $suffix = New-Object Windows.Forms.Label
+    $suffix.Text = $unit
+    $suffix.AutoSize = $true
+    $suffix.Margin = '3,5,0,0'
+    $inputRow.Controls.Add($suffix)
+}
+
 function Add-Setting($panel, $key, $label, $default, $width, $caption) {
+    $unit = ''
+    if ($label -match '^(.*?) \((px|%)\)$') {
+        $label = $Matches[1]
+        $unit = $Matches[2]
+    }
     if (-not $caption) {
         $caption = New-Object Windows.Forms.Label
         $caption.Text = $label
@@ -310,6 +374,7 @@ function Add-Setting($panel, $key, $label, $default, $width, $caption) {
     $field.Margin = '0,2,5,0'
     $inputRow.Controls.Add($field)
     $panel.Settings[$key] = $field
+    if ($unit) { Add-UnitLabel $inputRow $unit }
 }
 
 function Add-Color($panel) {
@@ -336,6 +401,22 @@ function Add-Color($panel) {
     $field.Parent.Controls.Add($picker)
 }
 
+function Watch-IntegerField($field, [int]$minimum, $toolTip) {
+    $validate = {
+        $value = 0
+        $valid = -not $field.Enabled -or ([int]::TryParse($field.Text.Trim(), [ref]$value) -and $value -ge $minimum)
+        $field.BackColor = if ($valid) {
+            if ($field.Enabled) { [Drawing.SystemColors]::Window } else { [Drawing.SystemColors]::Control }
+        } else { [Drawing.Color]::MistyRose }
+        $message = if ($valid) { '' } else { "Invalid number. Enter a whole number of $minimum or more." }
+        $field.AccessibleDescription = $message
+        $toolTip.SetToolTip($field, $message)
+    }.GetNewClosure()
+    $field.Add_TextChanged($validate)
+    $field.Add_EnabledChanged($validate)
+    & $validate
+}
+
 function Add-Clone($panel, [bool]$enabled) {
     $check = New-Object Windows.Forms.CheckBox
     $check.Text = 'Clone last frame'
@@ -350,6 +431,7 @@ function Add-Clone($panel, [bool]$enabled) {
     $panel.Settings.Clone.Parent.Controls.Add($copiesLabel)
     $panel.Check = $check
     $panel.Settings.Clone.Enabled = $enabled
+    Watch-IntegerField $panel.Settings.Clone 0 $validationTip
     $check.Add_CheckedChanged({ $panel.Settings.Clone.Enabled = $check.Checked }.GetNewClosure())
 }
 
@@ -442,6 +524,9 @@ function Start-Conversion($panel) {
         $info.WorkingDirectory = $scriptDir
         $info.Arguments = ((@('-hide_banner', '-nostdin', '-nostats', '-loglevel', 'error', $overwrite) + $arguments) |
             ForEach-Object { Quote-Argument $_ }) -join ' '
+                if ($info.Arguments.Length + $info.FileName.Length -gt 32000) {
+            throw 'The paths and filter settings exceed the Windows command line limit. Try shorter paths or use fewer GIFs.'
+        }
         $info.UseShellExecute = $false
         $info.CreateNoWindow = $true
         $info.RedirectStandardError = $true
@@ -463,6 +548,7 @@ $form.Font = New-Object Drawing.Font('Segoe UI', 9)
 $form.AutoScaleMode = 'Font'
 $form.StartPosition = 'CenterScreen'
 $form.ShowIcon = $false
+$validationTip = New-Object Windows.Forms.ToolTip
 $form.ClientSize = New-Object Drawing.Size(910, 850)
 $form.BackColor = [Drawing.SystemColors]::Control
 $form.MinimumSize = New-Object Drawing.Size(500, 400)
@@ -486,7 +572,7 @@ $form.Controls.Add($status)
 $telegram = New-Panel 'PNG sequence to MP4' 'telegram' 'First PNG' 'animation_0001.png' 'animation_for_telegram' '.mp4'
 Add-Color $telegram
 Add-Setting $telegram 'Size' 'Output size (px)' 800 48
-Add-Setting $telegram 'Border' 'Border (%)' 10 38
+Add-Setting $telegram 'Padding' 'Padding (%)' 10 38
 Add-Setting $telegram 'Fps' 'FPS' 5 38
 Add-Clone $telegram $true
 
@@ -503,68 +589,344 @@ $frames.Options.Controls.Add($hint)
 
 $grid = New-Panel 'GIFs to an MP4 grid' 'grid' 'GIF folder' 'GIF_input' 'animation_grid' '.mp4'
 Add-Color $grid
-Add-Setting $grid 'Size' 'Tile size (px)' 200 44
-Add-Setting $grid 'Padding' 'Border (px)' 0 36
+
 Add-Setting $grid 'Fps' 'FPS' 4 38
 Add-Clone $grid $false
 
 $layoutOptions = New-Object Windows.Forms.FlowLayoutPanel
 $layoutOptions.Dock = 'Fill'
-$layoutOptions.WrapContents = $true
+$layoutOptions.FlowDirection = 'TopDown'
+$layoutOptions.WrapContents = $false
+$layoutBox = New-Object Windows.Forms.GroupBox
+$layoutBox.Text = 'Grid layout and preview'
+$layoutBox.Dock = 'Fill'
+$layoutBox.Controls.Add($layoutOptions)
 $gridTable = $grid.Group.Controls[0]
-$gridTable.Controls.Add($layoutOptions, 0, 4)
-$gridTable.SetColumnSpan($layoutOptions, 3)
-$layoutGroup = New-OptionGroup $layoutOptions
-$layoutGroup.AccessibleName = 'Grid layout'
+$gridTable.Controls.Add($layoutBox, 0, 4)
+$gridTable.SetColumnSpan($layoutBox, 3)
 
-foreach ($axis in 'Columns','Rows') {
-    $caption = New-Object Windows.Forms.Label
-    $caption.Text = $axis
-    $caption.AutoSize = $true
-    $caption.Margin = '3,6,3,0'
-    $layoutGroup.Controls.Add($caption)
-    $choice = New-Object Windows.Forms.ComboBox
-    $choice.DropDownStyle = 'DropDownList'
-    $choice.Width = 44
-    $choice.Items.AddRange([object[]](1..8))
-    $choice.SelectedIndex = if ($axis -eq 'Columns') { 2 } else { 1 }
-    $choice.Margin = '0,3,8,0'
-    $layoutGroup.Controls.Add($choice)
-    $grid.Settings[$axis] = $choice
-}
-$preview = New-Object Windows.Forms.Panel
-$preview.Size = New-Object Drawing.Size(52, 33)
-$preview.Margin = '0,0,0,0'
-$preview.AccessibleName = 'Grid layout preview'
-$columnChoice = $grid.Settings.Columns
-$rowChoice = $grid.Settings.Rows
-$preview.Add_Paint({
-    param($sender, $eventArgs)
-    $columns = [int]$columnChoice.SelectedItem
-    $rows = [int]$rowChoice.SelectedItem
-    $cell = [Math]::Floor([Math]::Min(($sender.ClientSize.Width - 6) / $columns, ($sender.ClientSize.Height - 4) / $rows))
-    $left = [int][Math]::Floor(($sender.ClientSize.Width - $cell * $columns) / 2)
-    $top = [int][Math]::Floor(($sender.ClientSize.Height - $cell * $rows) / 2)
-    for ($row = 0; $row -lt $rows; $row++) {
-        for ($column = 0; $column -lt $columns; $column++) {
-            $eventArgs.Graphics.FillRectangle([Drawing.SystemBrushes]::ControlDarkDark,
-                [int]($left + $column * $cell), [int]($top + $row * $cell), [int]($cell - 1), [int]($cell - 1))
-        }
+$layoutInputs = New-Object Windows.Forms.FlowLayoutPanel
+$layoutInputs.Margin = '0,0,0,0'
+$layoutInputs.WrapContents = $true
+$layoutOptions.Controls.Add($layoutInputs)
+$axisInputs = New-OptionGroup $layoutInputs
+$axisInputs.FlowDirection = 'TopDown'
+$sizeInputs = New-OptionGroup $layoutInputs
+$sizeInputs.FlowDirection = 'TopDown'
+
+function Add-GridLayoutInput($parent, $key, $title, [int]$initial, [int]$minimum, [int]$sliderMax, [string]$unit = '', $tileSizeField) {
+    $line = New-OptionGroup $parent
+    $label = New-Object Windows.Forms.Label
+    $label.Text = $title
+    $label.TextAlign = 'MiddleLeft'
+    $label.Size = New-Object Drawing.Size(66, 29)
+    $line.Controls.Add($label)
+
+    $slider = $null
+    if ($sliderMax -gt 0) {
+        $slider = New-Object Windows.Forms.TrackBar
+        $slider.Minimum = $minimum
+        $slider.Maximum = $sliderMax
+        $slider.TickFrequency = 1
+        $slider.SmallChange = 1
+        $slider.LargeChange = 1
+        $slider.AutoSize = $false
+        $slider.Size = New-Object Drawing.Size(152, 30)
+        $slider.Value = $initial
+        $slider.AccessibleName = $title
+        $line.Controls.Add($slider)
+
     }
-}.GetNewClosure())
-$updatePreview = {
-    $preview.AccessibleDescription = "$($columnChoice.SelectedItem) columns by $($rowChoice.SelectedItem) rows"
-    $preview.Invalidate()
-}.GetNewClosure()
-$columnChoice.Add_SelectedIndexChanged($updatePreview)
-$rowChoice.Add_SelectedIndexChanged($updatePreview)
-& $updatePreview
-$layoutGroup.Controls.Add($preview)
+
+    $field = New-Object Windows.Forms.TextBox
+    $field.Text = "$initial"
+    $field.Width = 55
+    $field.AccessibleName = if ($unit) { "$title in pixels" } else { "$title count" }
+    $line.Controls.Add($field)
+    if ($unit) { Add-UnitLabel $line $unit }
+    $grid.Settings[$key] = $field
+    Watch-IntegerField $field $minimum $validationTip
+    if (-not $slider) { return }
+
+    $sync = @{ Updating = $false }
+    $updateSlider = {
+        $sync.Updating = $true
+        try {
+            if ($key -eq 'Padding') {
+                $tileSize = 0
+                $slider.Enabled = [int]::TryParse($tileSizeField.Text.Trim(), [ref]$tileSize) -and $tileSize -ge 1 -and $tileSize -le 10000
+                if (-not $slider.Enabled) { return }
+                $maximum = [int][Math]::Floor($tileSize / 4)
+                $slider.Maximum = $maximum
+                $slider.TickFrequency = [int][Math]::Max(1, [Math]::Ceiling($maximum / 5))
+                $slider.LargeChange = $slider.TickFrequency
+                $slider.Enabled = $maximum -gt 0
+
+            }
+            $value = 0
+            if ([int]::TryParse($field.Text.Trim(), [ref]$value) -and $value -ge $minimum) {
+                $slider.Value = [Math]::Min($value, $slider.Maximum)
+            }
+        } finally { $sync.Updating = $false }
+    }.GetNewClosure()
+    $field.Add_TextChanged($updateSlider)
+    $slider.Add_ValueChanged({
+        if (-not $sync.Updating) { $field.Text = [string]$slider.Value }
+    }.GetNewClosure())
+    $slider.Add_MouseUp({
+        param($sender, $eventArgs)
+        if ($eventArgs.Button -eq [Windows.Forms.MouseButtons]::Left) { $field.Text = [string]$slider.Value }
+    }.GetNewClosure())
+    if ($key -eq 'Padding') { $tileSizeField.Add_TextChanged($updateSlider) }
+    & $updateSlider
+}
+
+Add-GridLayoutInput $axisInputs 'Columns' 'Columns' 3 1 5
+Add-GridLayoutInput $axisInputs 'Rows' 'Rows' 2 1 5
+Add-GridLayoutInput $sizeInputs 'Size' 'Tile size' 200 1 0 'px'
+$tileSizeField = $grid.Settings.Size
+Add-GridLayoutInput $sizeInputs 'Padding' 'Padding' 0 0 50 'px' $tileSizeField
+$grid.Settings.Size.Parent.MinimumSize = New-Object Drawing.Size(0, $grid.Settings.Padding.Parent.PreferredSize.Height)
 $gridHint = New-Object Windows.Forms.Label
 $gridHint.AutoSize = $true
-$gridHint.Margin = '8,7,0,0'
+$gridHint.Margin = '4,4,4,4'
 $gridHint.Text = 'Sorted by filename (A to Z). Empty slots stay blank. Extra GIFs are skipped.'
 $layoutOptions.Controls.Add($gridHint)
+$preview = New-Object Windows.Forms.Panel
+$preview.Size = New-Object Drawing.Size(740, 330)
+$preview.BackColor = [Drawing.SystemColors]::Window
+# Present each completed paint at once instead of showing the background erase.
+$bufferProperty = [Windows.Forms.Control].GetProperty('DoubleBuffered', [Reflection.BindingFlags]'Instance,NonPublic')
+$bufferProperty.SetValue($preview, $true, $null)
+$preview.BorderStyle = 'FixedSingle'
+$preview.AccessibleName = 'Live grid layout preview'
+$layoutOptions.Controls.Add($preview)
+$previewCache = @{ Folder = ''; Names = @(); Items = @(); Cycle = 0; Error = '' }
+$previewClock = New-Object Diagnostics.Stopwatch
+$previewPlayback = @{ Fps = 0; Total = [long]0; PaintedFrame = [long]-1 }
+$animationTimer = New-Object Windows.Forms.Timer
+$animationTimer.Interval = 33
+$previewTimer = New-Object Windows.Forms.Timer
+$previewTimer.Interval = 250
+
+function Clear-GridImages {
+    foreach ($item in $previewCache.Items) {
+        if ($item) {
+            $item.Image.Dispose()
+            $item.Stream.Dispose()
+        }
+    }
+    $previewCache.Items = @()
+}
+
+function Refresh-GridImages {
+    $previewTimer.Stop()
+    $folder = $grid.Source.Text.Trim()
+    try { if ($folder) { $folder = Get-FullPath $folder } } catch { $folder = '' }
+    $names = @()
+    $previewCache.Error = ''
+    try {
+        $columns = Get-Integer $grid.Settings.Columns 'Columns' 1 2147483647
+        $rows = Get-Integer $grid.Settings.Rows 'Rows' 1 2147483647
+        if ([IO.Directory]::Exists($folder)) {
+            $limit = [Math]::Min([int]::MaxValue, [long]$rows * $columns)
+            $names = @(Get-SortedGifNames $folder | Select-Object -First $limit)
+        }
+    } catch { $previewCache.Error = $_.Exception.Message }
+    if ($previewCache.Folder -ne $folder -or ($names -join '|') -cne ($previewCache.Names -join '|')) {
+        Clear-GridImages
+        $previewCache.Folder = $folder
+        $previewCache.Names = $names
+        $previewCache.Items = @(foreach ($name in $names) {
+            try { Get-GridGifInfo (Join-Path $folder $name) $true }
+            catch { $null }
+        })
+    }
+    $previewCache.Cycle = 0
+    if ($names.Count) {
+        $counts = @($previewCache.Items | Where-Object { $_ } | ForEach-Object Frames)
+        if ($counts.Count -ne $names.Count) {
+            $previewCache.Error = 'At least one selected GIF could not be decoded.'
+        } else {
+            try { $previewCache.Cycle = Get-GridCycle $counts }
+            catch { $previewCache.Error = $_.Exception.Message }
+        }
+    }
+    $previewClock.Restart()
+    if ($previewCache.Cycle) { $animationTimer.Start() } else { $animationTimer.Stop() }
+    $preview.Invalidate()
+}
+
+function Get-GridPreviewFrame {
+    if ($previewPlayback.Total -le 0) { return [long]0 }
+    return [long]([Math]::Floor($previewClock.Elapsed.TotalSeconds * $previewPlayback.Fps) % $previewPlayback.Total)
+}
+
+function Paint-GridPreview($canvas, $graphics) {
+    $previewPlayback.Total = [long]0
+    $font = $canvas.Font
+    $ink = [Drawing.SystemBrushes]::WindowText
+    try {
+        $settings = $grid.Settings
+        $columns = Get-Integer $settings.Columns 'Columns' 1 2147483647
+        $rows = Get-Integer $settings.Rows 'Rows' 1 2147483647
+        $size = Get-Integer $settings.Size 'Tile size (px)' 1 10000
+        $pad = Get-Integer $settings.Padding 'Padding (px)' 0 10000
+    } catch {
+        $canvas.AccessibleDescription = $_.Exception.Message
+        $graphics.DrawString($_.Exception.Message, $font, $ink, 10, 10)
+        return
+    }
+    $cell = $size + 2 * $pad
+    $width = [long]$columns * $cell
+    $height = [long]$rows * $cell
+    $gap = 2 * $pad
+    $dimensions = "Video: $width x $height px"
+    $tileInfo = "Tile: $cell x $cell px  |  GIF area: $size x $size px"
+    $padInfo = "Padding: $pad px per side  |  Gap between GIF areas: $gap px"
+    $frameInfo = if ($previewCache.Error) { $previewCache.Error } else { 'Select a GIF folder to play the preview.' }
+    $frameIndex = [long]0
+    if ($previewCache.Cycle) {
+        try {
+            $fps = Get-Integer $settings.Fps 'FPS' 1 2147483647
+            $copies = if ($grid.Check.Checked) { Get-Integer $settings.Clone 'Frame copies' 0 2147483647 } else { 0 }
+            $total = $previewCache.Cycle + $copies
+            $previewPlayback.Fps = $fps
+            $previewPlayback.Total = $total
+            $frameIndex = Get-GridPreviewFrame
+            $previewPlayback.PaintedFrame = $frameIndex
+            $frameInfo = "Frame $($frameIndex + 1) / $total  |  $fps FPS  |  $($previewCache.Names.Count) GIFs"
+            if ($copies) { $frameInfo += "  |  $copies cloned" }
+        } catch { $frameInfo = $_.Exception.Message }
+    }
+    $canvas.AccessibleDescription = "$dimensions. $tileInfo. $padInfo. $frameInfo"
+    $graphics.DrawString($frameInfo, $font, $ink, 10, 65)
+    $graphics.DrawString($dimensions, $font, $ink, 10, 8)
+    $graphics.DrawString($tileInfo, $font, $ink, 10, 27)
+    $graphics.DrawString($padInfo, $font, $ink, 10, 46)
+    if ($width -gt 32767 -or $height -gt 32767) {
+        $graphics.DrawString('Each output dimension must be 32,767 px or less.', $font, [Drawing.Brushes]::Firebrick, 10, 68)
+        return
+    }
+    $color = [Drawing.SystemColors]::ControlDark
+    $colorLabel = 'Invalid color'
+    try {
+        $hex = Get-Color $settings.Color
+        $colorLabel = '#' + $hex.Substring(2).ToUpperInvariant()
+        $color = [Drawing.ColorTranslator]::FromHtml($colorLabel)
+    } catch { }
+    $swatchGap = 9
+    $availableWidth = $canvas.ClientSize.Width - 100 - $swatchGap
+    $availableHeight = $canvas.ClientSize.Height - 130
+    if ($availableWidth -lt 1 -or $availableHeight -lt 1) { return }
+    $scale = [Math]::Min($availableWidth / ($width + 100), $availableHeight / $height)
+    $step = $cell * $scale
+    $inset = $pad * $scale
+    $inner = $size * $scale
+    $x = 88 + ($availableWidth - ($width + 100) * $scale) / 2
+    $y = 116 + ($availableHeight - $height * $scale) / 2
+    $right = $x + $width * $scale
+    $bottom = $y + $height * $scale
+    $line = [Drawing.SystemPens]::ControlDarkDark
+    $graphics.DrawLine($line, [single]$x, [single]($y - 9), [single]$right, [single]($y - 9))
+    $graphics.DrawLine($line, [single]$x, [single]($y - 13), [single]$x, [single]($y - 5))
+    $graphics.DrawLine($line, [single]$right, [single]($y - 13), [single]$right, [single]($y - 5))
+    $graphics.DrawString("$width px", $font, $ink, [single]$x, [single]($y - 30))
+    $graphics.DrawLine($line, [single]($x - 9), [single]$y, [single]($x - 9), [single]$bottom)
+    $graphics.DrawLine($line, [single]($x - 13), [single]$y, [single]($x - 5), [single]$y)
+    $graphics.DrawLine($line, [single]($x - 13), [single]$bottom, [single]($x - 5), [single]$bottom)
+    $graphics.DrawString("$height px", $font, $ink, [single]($x - 83), [single]$y)
+    $swatchX = $right + $swatchGap
+    $swatchWidth = [Math]::Max(1, 100 * $scale)
+    $brush = New-Object Drawing.SolidBrush($color)
+    try {
+        $graphics.FillRectangle($brush, [single]$x, [single]$y, [single]($right - $x), [single]($bottom - $y))
+        $graphics.FillRectangle($brush, [single]$swatchX, [single]$y, [single]$swatchWidth, [single]($bottom - $y))
+    } finally { $brush.Dispose() }
+    $graphics.DrawRectangle($line, [single]$swatchX, [single]$y, [single]$swatchWidth, [single]($bottom - $y))
+    $graphics.DrawString($colorLabel, $font, $ink, [single][Math]::Min($swatchX, $canvas.ClientSize.Width - 75), [single]($y - 30))
+    # Below three display pixels per tile, individual slots cannot be drawn legibly.
+    if ($step -lt 3) {
+        $graphics.DrawRectangle($line, [single]$x, [single]$y, [single]($right - $x), [single]($bottom - $y))
+        $graphics.DrawString("$columns columns x $rows rows", $font, $ink, 10, 67)
+        return
+    }
+    $graphics.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::NearestNeighbor
+    $graphics.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::Half
+    $videoFrame = [Math]::Min($frameIndex, [Math]::Max(0, $previewCache.Cycle - 1))
+    for ($row = 0; $row -lt $rows; $row++) {
+        for ($column = 0; $column -lt $columns; $column++) {
+            $left = $x + $column * $step
+            $top = $y + $row * $step
+            $index = $row * $columns + $column
+            $item = if ($index -lt $previewCache.Items.Count) { $previewCache.Items[$index] }
+            if ($item -and $inner -ge 5) {
+                $frame = [int]($videoFrame % $item.Frames)
+                if ($item.Frame -ne $frame) {
+                    [void]$item.Image.SelectActiveFrame([Drawing.Imaging.FrameDimension]::Time, $frame)
+                    $item.Frame = $frame
+                }
+                $longest = [Math]::Max($item.Width, $item.Height)
+                $w = [Math]::Max(1, [Math]::Round($size * $item.Width / $longest)) * $scale
+                $h = [Math]::Max(1, [Math]::Round($size * $item.Height / $longest)) * $scale
+                $graphics.DrawImage($item.Image, [single]($left + $inset + ($inner - $w)/2),
+                    [single]($top + $inset + $inner - $h), [single]$w, [single]$h)
+            } elseif (-not $previewCache.Names.Count) {
+                $graphics.FillRectangle([Drawing.Brushes]::WhiteSmoke, [single]($left + $inset), [single]($top + $inset), [single]$inner, [single]$inner)
+                if ($inner -ge 30) {
+                    $graphics.DrawString('GIF', $font, $ink, [single]($left + $step/2 - 10), [single]($top + $step/2 - 7))
+                }
+            }
+            $graphics.DrawRectangle($line, [single]$left, [single]$top, [single]$step, [single]$step)
+            if ($inset -ge 2 -and $inner -ge 3) {
+                $graphics.DrawRectangle([Drawing.SystemPens]::ControlLight, [single]($left + $inset),
+                    [single]($top + $inset), [single]$inner, [single]$inner)
+            }
+        }
+    }
+    # Highlight the padding on the first tile, including the two-sided gap.
+    if ($pad -gt 0 -and $inset -ge 3) {
+        $markY = [single]($y + $step / 2)
+        $graphics.DrawLine([Drawing.Pens]::SteelBlue, [single]$x, $markY, [single]($x + $inset), $markY)
+        $graphics.DrawLine([Drawing.Pens]::SteelBlue, [single]($x + $inset), ($markY - 5), [single]($x + $inset), ($markY + 5))
+        if ($inset -ge 28) {
+            $graphics.DrawString("$pad px", $font, [Drawing.Brushes]::MidnightBlue,
+                [single]($x + 2), [single]($markY + 3))
+        }
+        if ($columns -gt 1) {
+            $markX = $x + $step
+            if (2 * $inset -ge 30) {
+                $graphics.DrawString("$gap px", $font, [Drawing.Brushes]::MidnightBlue,
+                    [single]($markX - $inset + 2), [single]($markY + 3))
+            }
+            $graphics.DrawLine([Drawing.Pens]::SteelBlue, [single]($markX - $inset), $markY, [single]($markX + $inset), $markY)
+            $graphics.DrawLine([Drawing.Pens]::SteelBlue, [single]($markX - $inset), ($markY - 5), [single]($markX - $inset), ($markY + 5))
+            $graphics.DrawLine([Drawing.Pens]::SteelBlue, [single]($markX + $inset), ($markY - 5), [single]($markX + $inset), ($markY + 5))
+        }
+    }
+}
+
+$preview.Add_Paint({ param($sender, $eventArgs) Paint-GridPreview $sender $eventArgs.Graphics })
+$preview.Add_SizeChanged({ $preview.Invalidate() })
+$grid.Settings.Color.Add_TextChanged({ $preview.Invalidate() })
+$previewTimer.Add_Tick({ Refresh-GridImages })
+$animationTimer.Add_Tick({
+    if ($preview.Visible -and $previewPlayback.Total -gt 1 -and
+        (Get-GridPreviewFrame) -ne $previewPlayback.PaintedFrame) {
+        $preview.Invalidate()
+    }
+})
+$grid.Settings.Fps.Add_TextChanged({ $previewClock.Restart(); $preview.Invalidate() })
+$grid.Settings.Clone.Add_TextChanged({ $previewClock.Restart(); $preview.Invalidate() })
+$grid.Check.Add_CheckedChanged({ $previewClock.Restart(); $preview.Invalidate() })
+foreach ($field in $grid.Settings.Columns,$grid.Settings.Rows,$grid.Settings.Size,$grid.Settings.Padding,$grid.Source) {
+    $field.Add_TextChanged({
+        $preview.Invalidate()
+        $previewTimer.Stop()
+        $previewTimer.Start()
+    })
+}
+$previewTimer.Start()
 
 $panels = @($frames, $telegram, $gif, $grid)
 for ($index = 0; $index -lt $panels.Count; $index++) {
@@ -615,10 +977,16 @@ function Update-OptionLayout {
                     $table.RowStyles[3].Height = $optionsHeight
                     $height = $pane.Height + $optionsHeight - 34
                     if ($pane.Mode -eq 'grid') {
-                        $gridWidth = [Math]::Max(1, $layoutOptions.ClientSize.Width)
+                        $gridWidth = [Math]::Max(20, $gridTable.ClientSize.Width - $gridTable.Padding.Horizontal - 20)
+                        $layoutInputs.Width = $gridWidth
+                        $sizeInputs.Margin = if ($axisInputs.PreferredSize.Width + $sizeInputs.PreferredSize.Width + 12 -le $gridWidth) {
+                            '12,0,0,0'
+                        } else { '0,0,0,0' }
+                        $layoutInputs.Height = $layoutInputs.GetPreferredSize((New-Object Drawing.Size($gridWidth,0))).Height
+                        $preview.Width = $gridWidth - $preview.Margin.Horizontal
                         $gridHint.MaximumSize = New-Object Drawing.Size(($gridWidth - $gridHint.Margin.Horizontal), 0)
                         $available = New-Object Drawing.Size($gridWidth, 0)
-                        $gridHeight = [Math]::Max(40, $layoutOptions.GetPreferredSize($available).Height + $layoutOptions.Margin.Vertical)
+                        $gridHeight = [Math]::Max(40, $layoutOptions.GetPreferredSize($available).Height + 28)
                         $table.RowStyles[4].Height = $gridHeight
                         $height += $gridHeight - 40
                     }
@@ -646,6 +1014,20 @@ if ($env:ANIM_GUI_DROP) {
     }
 }
 
+function Format-FFmpegError([string]$stderr, [int]$exitCode) {
+    $lines = @($stderr -split '\r?\n' | ForEach-Object {
+        $_.Trim() -replace '^\[[^\]]+ @ [0-9A-Fa-f]+\]\s*', ''
+    } | Where-Object { $_ } | Select-Object -Unique)
+    $specific = @($lines | Where-Object {
+        $_ -notmatch '^(Conversion failed!?$|Error opening input files:|Error opening output files:|Task finished with error code:|Terminating thread with return code|Nothing was written into output file|Error while filtering:|Error sending frames to consumers:|Error submitting a packet to the muxer:)'
+    })
+    if ($specific.Count) { $lines = $specific }
+    if (-not $lines.Count) { return "FFmpeg exited with code $exitCode without an error message." }
+    $message = $lines -join [Environment]::NewLine
+    if ($message.Length -gt 1800) { return $message.Substring(0, 1800) + '...' }
+    return $message
+}
+
 $job = @{ Process = $null; Stderr = $null }
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 200
@@ -662,8 +1044,8 @@ $timer.Add_Tick({
         $status.Text = 'Conversion complete.'
     } else {
         $status.Text = "FFmpeg error (code $code)."
-        if ($details.Length -gt 2200) { $details = $details.Substring($details.Length - 2200) }
-        [void][Windows.Forms.MessageBox]::Show($form, ($status.Text + [Environment]::NewLine + $details), 'Conversion failed', 'OK', 'Error')
+        $message = Format-FFmpegError $details $code
+        [void][Windows.Forms.MessageBox]::Show($form, $message, 'Conversion failed', 'OK', 'Error')
     }
 })
 $form.Add_FormClosing({
@@ -674,4 +1056,11 @@ $form.Add_FormClosing({
     }
 })
 try { [void]$form.ShowDialog() }
-finally { $timer.Dispose(); $form.Dispose() }
+finally {
+    $timer.Dispose()
+    $previewTimer.Dispose()
+    $animationTimer.Dispose()
+    Clear-GridImages
+    $validationTip.Dispose()
+    $form.Dispose()
+}
