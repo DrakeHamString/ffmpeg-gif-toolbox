@@ -1,5 +1,5 @@
 @echo off
-rem v1.0 release
+rem v1.3 release
 setlocal DisableDelayedExpansion
 set "ANIM_GUI_SCRIPT=%~f0"
 set "ANIM_GUI_DROP=%~1"
@@ -13,7 +13,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
 
-$appVersion = '1.0'
+$appVersion = '1.3'
 $appTitle = "Animation Tools v$appVersion"
 $scriptDir = [IO.Path]::GetDirectoryName($env:ANIM_GUI_SCRIPT)
 $ffmpeg = Join-Path $scriptDir 'ffmpeg.exe'
@@ -531,14 +531,17 @@ function Update-GridGifPaletteChoice {
 }
 
 function Get-GifBackground($folder,$name) {
-    $file = [IO.FileInfo](Join-Path $folder $name)
+    $file = [IO.FileInfo](Get-GridInputPath $folder $name)
+    $key = Get-GridInputKey $folder $name
     $stamp = "$($file.Length)/$($file.LastWriteTimeUtc.Ticks)"
-    $value = $gifBackgrounds[$file.FullName]
+    $value = $gifBackgrounds[$key]
     if (!$value -or $value.Stamp -ne $stamp) {
+        $original = if (Get-GridInputParts $name) { $gifBackgrounds[$file.FullName] }
         $enabled = $file.BaseName -match '([a-f0-9]{6})$'
         $hex = if ($enabled) { $Matches[1].ToUpperInvariant() } else { 'FFFFFF' }
         $value = @{ Enabled = $enabled; Hex = $hex; Stamp = $stamp }
-        $gifBackgrounds[$file.FullName] = $value
+        if ($original -and $original.Stamp -eq $stamp) { $value = $original.Clone() }
+        $gifBackgrounds[$key] = $value
     }
     return $value
 }
@@ -548,7 +551,10 @@ function Get-PaletteEntries($folder,$groups,[bool]$allColors = $false) {
     foreach ($group in $groups) {
         $entries = [Collections.Generic.HashSet[int]]::new()
         foreach ($name in $group.Names) {
-            $entries.UnionWith((Get-GridPaletteInfo ([IO.FileInfo](Join-Path $folder $name))).Entries)
+            $file = [IO.FileInfo](Get-GridInputPath $folder $name)
+            $info = Get-GridPaletteInfo $file
+            if (Get-GridInputParts $name) { $info = Get-GridVisiblePaletteInfo $file $info $grid.Settings $name }
+            $entries.UnionWith($info.Entries)
         }
         if ($null -eq $result) { $result = $entries } elseif ($allColors) { $result.UnionWith($entries) } else { $result.IntersectWith($entries) }
     }
@@ -703,16 +709,19 @@ function Get-GridStillPaletteInfo([IO.FileInfo]$file) {
     } finally { $stream.Dispose() }
 }
 
-function Get-GridImageSourceRectangle($settings,[int]$width,[int]$height,[bool]$still) {
-    if (!$still -or !$settings.FillStillTiles.Checked) { return [Drawing.Rectangle]::new(0,0,$width,$height) }
+function Get-GridImageSourceRectangle($settings,[int]$width,[int]$height,[bool]$still,[string]$name) {
+    $part = Get-GridInputRectangle $name $width $height
+    if (!$still -or !$settings.FillStillTiles.Checked) { return $part }
+    $width = $part.Width
+    $height = $part.Height
     $side = [Math]::Min($width,$height)
     $x = [int][Math]::Floor(($width-$side)*$settings.Horizontal.Tag/2)
     $y = [int][Math]::Floor(($height-$side)*$settings.Vertical.Tag/2)
-    return [Drawing.Rectangle]::new($x,$y,$side,$side)
+    return [Drawing.Rectangle]::new(($part.X+$x),($part.Y+$y),$side,$side)
 }
 
-function Get-GridVisiblePaletteInfo([IO.FileInfo]$file,$info,$settings) {
-    $rect = Get-GridImageSourceRectangle $settings $info.Width $info.Height ([bool]$info.Timing.Still)
+function Get-GridVisiblePaletteInfo([IO.FileInfo]$file,$info,$settings,[string]$name) {
+    $rect = Get-GridImageSourceRectangle $settings $info.Width $info.Height ([bool]$info.Timing.Still) $name
     if ($rect.Width -eq $info.Width -and $rect.Height -eq $info.Height) { return $info }
     if (!$info.Crops) { $info.Crops = @{} }
     $key = $rect.ToString()
@@ -724,11 +733,19 @@ function Get-GridVisiblePaletteInfo([IO.FileInfo]$file,$info,$settings) {
             try {
                 $entries = [Collections.Generic.HashSet[int]]::new()
                 $truncated = $false
-                $alpha = [GifAlphaScan]::CollectStillRegion($image,$rect,$entries,[ref]$truncated)
+                $alpha = $false
+                $frames = if ($info.Timing.Still) { 1 } else { $info.Timing.Frames }
+                for ($i=0; $i -lt $frames; $i++) {
+                    if ($frames -gt 1) { [void]$image.SelectActiveFrame([Drawing.Imaging.FrameDimension]::Time,$i) }
+                    $frameTruncated = $false
+                    if ([GifAlphaScan]::CollectStillRegion($image,$rect,$entries,[ref]$frameTruncated)) { $alpha = $true }
+                    if ($frameTruncated) { $truncated = $true }
+                    if ($alpha -and $truncated) { break }
+                }
                 $colors = 2
                 while ($colors -lt 256 -and $colors -lt $entries.Count) { $colors *= 2 }
                 $info.Crops[$key] = @{ Width=$rect.Width; Height=$rect.Height; Colors=$colors; Entries=$entries
-                    Local=$false; Truncated=$truncated; MayExposeBackground=$alpha; HasClearPixels=$alpha }
+                    Local=$info.Local; Truncated=$truncated; MayExposeBackground=$alpha; HasClearPixels=$alpha }
             } finally { $image.Dispose() }
         } finally { $stream.Dispose() }
     }
@@ -1212,13 +1229,13 @@ function Show-GridColorRangeDialog($owner) {
             foreach ($name in $group.Names) {
                 $choice = Get-GifBackground $previewCache.Folder $name
                 $color = if ($choice.Enabled) { [Drawing.ColorTranslator]::FromHtml('#' + $choice.Hex) } else { $gridBackdrop }
-                $path = Join-Path $previewCache.Folder $name
+                $path = Get-GridInputPath $previewCache.Folder $name
                 $stream = [IO.File]::OpenRead($path)
                 try {
                     $image = [Drawing.Image]::FromStream($stream)
                     try {
                         $animated = [IO.Path]::GetExtension($path) -eq '.gif'
-                        $region = Get-GridImageSourceRectangle $grid.Settings $image.Width $image.Height (!$animated)
+                        $region = Get-GridImageSourceRectangle $grid.Settings $image.Width $image.Height (!$animated) $name
                         [GridColorSamples]::ScanRegion($image,$animated,$color,$sampleSize,$region,$counts)
                     }
                     finally { $image.Dispose() }
@@ -1458,8 +1475,8 @@ function Get-BatchPaletteMatch($folder, $names, $background = $grid.Settings.Col
         $globalVisible = $layout.Blocked.Count -gt 0 -or $names.Count % $layout.Capacity -ne 0 -or (Get-Integer $grid.Settings.Padding 'Padding (px)' 0 16383) -gt 0
         $visibleColors = [Collections.Generic.HashSet[int]]::new()
         foreach ($name in $names) {
-            $file = [IO.FileInfo](Join-Path $folder $name)
-            $info = Get-GridVisiblePaletteInfo $file (Get-GridPaletteInfo $file) $grid.Settings
+            $file = [IO.FileInfo](Get-GridInputPath $folder $name)
+            $info = Get-GridVisiblePaletteInfo $file (Get-GridPaletteInfo $file) $grid.Settings $name
             $fit = $size * [Math]::Min($info.Width,$info.Height) / [Math]::Max($info.Width,$info.Height)
             $exposed = [Math]::Round($fit,[MidpointRounding]::AwayFromZero) -lt $size -or (Test-GifExposesBackground $file $info)
             if ($exposed) {
@@ -1580,10 +1597,66 @@ function Format-GridNumber([int]$index, [int]$total) {
     return $index.ToString('D' + $total.ToString().Length, [Globalization.CultureInfo]::InvariantCulture)
 }
 
+function Get-GridInputParts([string]$name) {
+    if ($name -match '^(?<Source>.+) <(?<X>[0-9]+)/(?<Columns>[0-9]+), (?<Y>[0-9]+)/(?<Rows>[0-9]+)>$') {
+        return @{ Source=$Matches.Source; X=([int]$Matches.X-1); Y=([int]$Matches.Y-1)
+            Columns=[int]$Matches.Columns; Rows=[int]$Matches.Rows }
+    }
+}
+
+function Get-GridInputOriginal([string]$name) {
+    $part = Get-GridInputParts $name
+    if ($part) { return $part.Source }
+    return $name
+}
+
+function Get-GridInputPath([string]$folder,[string]$name) {
+    Join-Path $folder (Get-GridInputOriginal $name)
+}
+
+function Get-GridInputKey([string]$folder,[string]$name) {
+    $original = Get-GridInputOriginal $name
+    (Join-Path $folder $original) + $name.Substring($original.Length)
+}
+
+function Expand-GridInputNames($names,$splits) {
+    foreach ($name in $names) {
+        $split = if ($splits) { $splits[$name] }
+        if (!$split) { $name; continue }
+        for ($y=1; $y -le $split.Rows; $y++) {
+            for ($x=1; $x -le $split.Columns; $x++) {
+                "$name <$x/$($split.Columns), $y/$($split.Rows)>"
+            }
+        }
+    }
+}
+
+function Get-GridInputRectangle([string]$name,[int]$width,[int]$height) {
+    $part = Get-GridInputParts $name
+    if (!$part) { return [Drawing.Rectangle]::new(0,0,$width,$height) }
+    if ($part.Columns -gt $width -or $part.Rows -gt $height) { throw "The selected split no longer fits $($part.Source)." }
+    $left = [int][Math]::Floor($part.X*[double]$width/$part.Columns)
+    $right = [int][Math]::Floor(($part.X+1)*[double]$width/$part.Columns)
+    $top = [int][Math]::Floor($part.Y*[double]$height/$part.Rows)
+    $bottom = [int][Math]::Floor(($part.Y+1)*[double]$height/$part.Rows)
+    return [Drawing.Rectangle]::new($left,$top,($right-$left),($bottom-$top))
+}
+
+function Get-GridSourceOrder($names,$order) {
+    $available = [Collections.Generic.HashSet[string]]::new([string[]]$names,[StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in $order) { if ($available.Remove($name)) { $name } }
+    foreach ($name in $names) { if ($available.Remove($name)) { $name } }
+}
+
 function Get-GridSelectedNames($panel, [string]$folder, [string]$output, [long]$limit) {
     $selection = $panel.Settings.GifSelection
-    $excluded = if ($selection.Folder -eq $folder.TrimEnd('\')) { ,$selection.Excluded }
-    Get-GridInputNames $folder $output ([int]::MaxValue) $panel.Settings.SplitIntoGrids.Checked |
+    $physical = @(Get-GridInputNames $folder $output ([int]::MaxValue) $panel.Settings.SplitIntoGrids.Checked)
+    if ($selection.Folder -eq $folder.TrimEnd('\')) {
+        $physical = @(Get-GridSourceOrder $physical $selection.Order)
+        $excluded = $selection.Excluded
+        $splits = $selection.Splits
+    }
+    Expand-GridInputNames $physical $splits |
         Where-Object { -not $excluded -or -not $excluded.Contains($_) } |
         Select-Object -First ([Math]::Min($limit, [int]::MaxValue))
 }
@@ -1707,6 +1780,160 @@ function Show-CustomGridLayout($owner,$settings) {
     } finally { $dialog.Dispose() }
 }
 
+function Get-GridPackedParts($layout,[string[]]$names) {
+    if (-not ('GridPartPacking2D' -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Linq;
+
+public static class GridPartPacking2D
+{
+    private sealed class Tile
+    {
+        public int Input;
+        public bool Group;
+    }
+
+    private sealed class Planner
+    {
+        private readonly int columns, rows;
+        private readonly long area;
+        private readonly HashSet<long> blocked;
+        private readonly Dictionary<long, Tile> used = new Dictionary<long, Tile>();
+        private readonly long[] positions;
+        private long cursor;
+
+        public Planner(int columns, int rows, long[] masked, int count)
+        {
+            this.columns = columns;
+            this.rows = rows;
+            area = (long)columns * rows;
+            blocked = new HashSet<long>(masked);
+            positions = new long[count];
+        }
+
+        public long[] Place(int[] lengths, int[] xs, int[] ys)
+        {
+            int start = 0;
+            foreach (int length in lengths)
+            {
+                if (length == 1) AddSingle(start);
+                else
+                {
+                    int minX = xs.Skip(start).Take(length).Min(), minY = ys.Skip(start).Take(length).Min();
+                    var pieces = Enumerable.Range(start, length).GroupBy(i =>
+                        new Point((xs[i] - minX) / columns, (ys[i] - minY) / rows));
+                    foreach (var piece in pieces)
+                        PlaceBlock(piece.ToArray(), xs, ys, piece.Key.X == 0 && piece.Key.Y == 0);
+                }
+                start += length;
+            }
+            return positions;
+        }
+
+        private void AddSingle(int input)
+        {
+            cursor = Next(cursor);
+            used[cursor] = new Tile { Input = input };
+            positions[input] = cursor;
+        }
+
+        private long Next(long slot)
+        {
+            while (blocked.Contains(slot % area) || used.ContainsKey(slot)) slot++;
+            return slot;
+        }
+
+        private void PlaceBlock(int[] inputs, int[] xs, int[] ys, bool canMoveEarlier)
+        {
+            int minX = inputs.Min(i => xs[i]), minY = inputs.Min(i => ys[i]);
+            int width = inputs.Max(i => xs[i]) - minX + 1, height = inputs.Max(i => ys[i]) - minY + 1;
+            var offsets = inputs.Select(i => (long)(ys[i] - minY) * columns + xs[i] - minX).ToArray();
+            cursor = Next(cursor);
+            long board = cursor / area * area;
+            long anchor = canMoveEarlier ? Find(cursor, board, -1, width, height, offsets, true) : -1;
+            if (anchor < 0) anchor = Find(cursor, board + area - 1, 1, width, height, offsets, false);
+            if (anchor < 0) anchor = Find(board + area, board + 2 * area - 1, 1, width, height, offsets, false);
+            if (anchor < 0)
+            {
+                // A custom mask can make the rectangle impossible even on an empty grid.
+                if (height > 1)
+                    foreach (var row in inputs.GroupBy(i => ys[i])) PlaceBlock(row.ToArray(), xs, ys, false);
+                else
+                    foreach (int input in inputs) AddSingle(input);
+                return;
+            }
+
+            var displaced = new List<Tile>();
+            for (int i = 0; i < inputs.Length; i++)
+            {
+                long slot = anchor + offsets[i];
+                Tile prior;
+                if (used.TryGetValue(slot, out prior)) displaced.Add(prior);
+                used[slot] = new Tile { Input = inputs[i], Group = true };
+                positions[inputs[i]] = slot;
+            }
+            foreach (var tile in displaced) AddSingle(tile.Input);
+        }
+
+        private long Find(long from, long to, int step, int width, int height, long[] offsets, bool moveSingles)
+        {
+            for (long slot = from; step > 0 ? slot <= to : slot >= to; slot += step)
+            {
+                long local = slot % area;
+                if (local % columns + width > columns || local / columns + height > rows) continue;
+                bool available = true;
+                foreach (long offset in offsets)
+                {
+                    long part = slot + offset;
+                    Tile occupied;
+                    if (blocked.Contains(part % area) ||
+                        (used.TryGetValue(part, out occupied) && (!moveSingles || occupied.Group)))
+                    {
+                        available = false;
+                        break;
+                    }
+                }
+                if (available) return slot;
+            }
+            return -1;
+        }
+    }
+
+    public static long[] Place(int columns, int rows, long[] masked, int[] lengths, int[] xs, int[] ys)
+    {
+        return new Planner(columns, rows, masked, xs.Length).Place(lengths, xs, ys);
+    }
+}
+"@ -ReferencedAssemblies 'System.dll','System.Core.dll','System.Drawing.dll'
+    }
+    $lengths = [Collections.Generic.List[int]]::new()
+    $xs = [Collections.Generic.List[int]]::new()
+    $ys = [Collections.Generic.List[int]]::new()
+    $previous = $null
+    foreach ($name in $names) {
+        $part = Get-GridInputParts $name
+        if ($part -and $previous -and $part.Source -eq $previous.Source) { $lengths[$lengths.Count-1]++ }
+        else { $lengths.Add(1) }
+        $xs.Add([int]$part.X)
+        $ys.Add([int]$part.Y)
+        $previous = $part
+    }
+    $mask = [long[]]@(if ($layout.Blocked) { $layout.Blocked })
+    [GridPartPacking2D]::Place($layout.Columns,$layout.Rows,$mask,$lengths.ToArray(),$xs.ToArray(),$ys.ToArray())
+}
+
+function Move-GridInputOrder($state,[string]$name,[int]$direction) {
+    $index = [Array]::IndexOf($state.Order,(Get-GridInputOriginal $name))
+    $neighbor = $index + $direction
+    if ($index -lt 0 -or $neighbor -lt 0 -or $neighbor -ge $state.Order.Count) { return $false }
+    $state.Order[$index] = $state.Order[$neighbor]
+    $state.Order[$neighbor] = Get-GridInputOriginal $name
+    return $true
+}
+
 function Get-GridBatches($panel, [string]$folder, [string]$output) {
     $columns = Get-Integer $panel.Settings.Columns 'Columns' 1 2147483647
     $rows = Get-Integer $panel.Settings.Rows 'Rows' 1 2147483647
@@ -1715,21 +1942,43 @@ function Get-GridBatches($panel, [string]$folder, [string]$output) {
     if ($capacity -lt 1) { return }
     $numbered = $panel.Settings.SplitIntoGrids.Checked
     $limit = if ($numbered) { [int]::MaxValue } else { $capacity }
-    $names = @(Get-GridSelectedNames $panel $folder $output $limit)
-    for ($start = 0; $start -lt $names.Count; $start += $capacity) {
-        $last = [Math]::Min($start + $capacity, $names.Count) - 1
-        $members = @($names[$start..$last])
+    $selection = $panel.Settings.GifSelection
+    $hasSplits = $selection.Folder -eq $folder.TrimEnd('\') -and $selection.Splits.Count
+    $names = @(Get-GridSelectedNames $panel $folder $output $(if ($hasSplits) { [int]::MaxValue } else { $limit }))
+    $placements = if ($hasSplits) {
+        $packed = @(Get-GridPackedParts $layout $names)
+        $boards = [ordered]@{}
+        for ($i=0; $i -lt $packed.Count; $i++) {
+            $board = [long][Math]::Floor($packed[$i] / $layout.Area)
+            if (!$numbered -and $board -ne 0) { continue }
+            if (!$boards.Contains([string]$board)) { $boards[[string]$board] = [Collections.Generic.List[object]]::new() }
+            $boards[[string]$board].Add(@{ Name=$names[$i]; Slot=([long]$packed[$i] % $layout.Area) })
+        }
+        foreach ($board in ($boards.Keys | Sort-Object { [long]$_ })) {
+            $tiles = @($boards[$board] | Sort-Object { $_.Slot })
+            @{ Names=@($tiles | ForEach-Object Name); Slots=@($tiles | ForEach-Object Slot) }
+        }
+    } else {
+        for ($start=0; $start -lt $names.Count; $start += $capacity) {
+            $last = [Math]::Min($start + $capacity,$names.Count)-1
+            $members = @($names[$start..$last])
+            @{ Names=$members; Slots=@(Get-GridTileIndices $layout $members.Count) }
+        }
+    }
+    $previousIndex = -1
+    foreach ($placement in $placements) {
+        $previousIndex++
+        $members = $placement.Names
         $key = $members -join "|"
         if ($batchSession.Folder -ne $folder) {
             $batchSession.Options.Clear()
             $batchSession.Folder = $folder
         }
         if (!$batchSession.Options.ContainsKey($key)) {
-            $previousIndex = [int]($start / $capacity)
             $previous = if ($batchSession.Refresh -and $previewCache.Folder -eq $folder -and $previousIndex -lt $previewCache.Batches.Count) { $previewCache.Batches[$previousIndex] }
             $batchSession.Options[$key] = if ($previous) { $previous.Options.Clone() } else { $batchDefaults.Clone() }
         }
-        $slots = @(Get-GridTileIndices $layout $members.Count)
+        $slots = $placement.Slots
         $slotToImage = @{}
         for ($i=0; $i -lt $slots.Count; $i++) { $slotToImage[$slots[$i]] = $i }
         @{ Names=$members; Slots=$slots; SlotToImage=$slotToImage; Options=$batchSession.Options[$key] }
@@ -1822,18 +2071,190 @@ function Select-CustomGifColor($owner,[string]$initial) {
     } finally { $dialog.Dispose() }
 }
 
+function Show-GridSplitOptions($owner,[string]$path,[int]$width,[int]$height,$initial) {
+    $preview = Get-GifSelectionImage $path
+    $dialog = New-Object Windows.Forms.Form
+    $timer = New-Object Windows.Forms.Timer
+    try {
+        $dialog.Text = 'Split selected images'
+        $dialog.ShowIcon = $false
+        $dialog.StartPosition = 'CenterParent'
+        $dialog.Font = $owner.Font
+        $dialog.ClientSize = [Drawing.Size]::new(622,510)
+        $dialog.MinimumSize = [Drawing.Size]::new(490,400)
+        $layout = New-Object Windows.Forms.TableLayoutPanel
+        $layout.Dock = 'Fill'
+        $layout.Padding = '10,8,10,8'
+        $layout.ColumnCount = 2; $layout.RowCount = 3
+        [void]$layout.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Absolute',124))
+        [void]$layout.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent',100))
+        [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute',43))
+        [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent',100))
+        [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute',41))
+        $dialog.Controls.Add($layout)
+
+        $canvas = New-Object Windows.Forms.UserControl
+        $canvas.Dock = 'Fill'
+        $canvas.AccessibleName = 'Animated split preview'
+        $canvas.BackColor = [Drawing.Color]::FromArgb(45,48,54)
+        $buffering = [Windows.Forms.Control].GetProperty('DoubleBuffered',[Reflection.BindingFlags]'Instance,NonPublic')
+        $buffering.SetValue($canvas,$true,$null)
+        $layout.Controls.Add($canvas,1,1)
+
+        $topHost = New-Object Windows.Forms.Panel
+        $topHost.Dock = 'Fill'
+        $layout.Controls.Add($topHost,1,0)
+        $top = New-Object Windows.Forms.FlowLayoutPanel
+        $top.AutoSize = $true; $top.WrapContents = $false
+        $topHost.Controls.Add($top)
+        $leftHost = New-Object Windows.Forms.Panel
+        $leftHost.Dock = 'Fill'
+        $layout.Controls.Add($leftHost,0,1)
+        $left = New-Object Windows.Forms.FlowLayoutPanel
+        $left.AutoSize = $true; $left.WrapContents = $false
+        $left.FlowDirection = 'TopDown'
+        $leftHost.Controls.Add($left)
+        $alignControls = {
+            $top.Left = [Math]::Max(0,[Math]::Floor(($topHost.ClientSize.Width-$top.PreferredSize.Width)/2))
+            $left.Top = [Math]::Max(0,[Math]::Floor(($leftHost.ClientSize.Height-$left.PreferredSize.Height)/2))
+        }.GetNewClosure()
+        $topHost.Add_SizeChanged($alignControls)
+        $leftHost.Add_SizeChanged($alignControls)
+        $vertical = New-Object Windows.Forms.Label
+        $vertical.AutoSize = $true; $vertical.Margin = '6,8,3,3'
+        $horizontal = New-Object Windows.Forms.Label
+        $horizontal.AutoSize = $true; $horizontal.Margin = '3,8,3,3'
+
+        $buttons = @{}
+        foreach ($axis in 'Vertical','Horizontal') {
+            foreach ($delta in -1,1) {
+                $button = New-Object Windows.Forms.Button
+                $button.Text = if ($delta -lt 0) { '-' } else { '+' }
+                $button.AccessibleName = if ($delta -lt 0) { "Remove $($axis.ToLowerInvariant()) cut" } else { "Add $($axis.ToLowerInvariant()) cut" }
+                $button.Size = [Drawing.Size]::new(44,29)
+                $button.Tag = @{ Axis=$axis; Delta=$delta }
+                $buttons["$axis/$delta"] = $button
+            }
+        }
+        $top.Controls.AddRange(@($buttons['Vertical/-1'],$buttons['Vertical/1'],$vertical))
+        $left.Controls.AddRange(@($horizontal,$buttons['Horizontal/-1'],$buttons['Horizontal/1']))
+
+        $footer = New-Object Windows.Forms.FlowLayoutPanel
+        $footer.Dock = 'Fill'; $footer.FlowDirection = 'RightToLeft'; $footer.WrapContents = $false
+        $layout.Controls.Add($footer,0,2); $layout.SetColumnSpan($footer,2)
+        $apply = New-Object Windows.Forms.Button
+        $apply.Text = 'Apply'; $apply.DialogResult = 'OK'; $apply.Size = [Drawing.Size]::new(85,29)
+        $cancel = New-Object Windows.Forms.Button
+        $cancel.Text = 'Cancel'; $cancel.DialogResult = 'Cancel'; $cancel.Size = [Drawing.Size]::new(85,29)
+        $reset = New-Object Windows.Forms.Button
+        $reset.Text = 'Reset cuts'; $reset.Size = [Drawing.Size]::new(92,29)
+        $pieces = New-Object Windows.Forms.Label
+        $pieces.AutoSize = $true; $pieces.Margin = '6,8,7,3'
+        $footer.Controls.AddRange(@($cancel,$apply,$reset,$pieces))
+        $dialog.AcceptButton = $apply; $dialog.CancelButton = $cancel
+
+        $state = @{
+            Vertical=[Math]::Max(0,[Math]::Min($width-1,[int]$initial.Columns-1))
+            Horizontal=[Math]::Max(0,[Math]::Min($height-1,[int]$initial.Rows-1))
+        }
+        $update = {
+            $vertical.Text = "Vertical cuts: $($state.Vertical)"
+            $horizontal.Text = "Horizontal cuts: $($state.Horizontal)"
+            $pieces.Text = "$([long]($state.Vertical+1)*($state.Horizontal+1)) pieces"
+            & $alignControls
+            $buttons['Vertical/-1'].Enabled = $state.Vertical -gt 0
+            $buttons['Vertical/1'].Enabled = $state.Vertical -lt $width-1
+            $buttons['Horizontal/-1'].Enabled = $state.Horizontal -gt 0
+            $buttons['Horizontal/1'].Enabled = $state.Horizontal -lt $height-1
+            $canvas.Invalidate()
+        }.GetNewClosure()
+        foreach ($button in $buttons.Values) {
+            $button.Add_Click({
+                param($sender,$eventArgs)
+                $state[$sender.Tag.Axis] += $sender.Tag.Delta
+                & $update
+            }.GetNewClosure())
+        }
+        $reset.Add_Click({ $state.Vertical=0; $state.Horizontal=0; & $update }.GetNewClosure())
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $frameAtTime = ${function:Get-GifSelectionFrame}
+        $canvas.Add_Paint({
+            param($sender,$eventArgs)
+            $graphics = $eventArgs.Graphics
+            $scale = [Math]::Min(([Math]::Max(1,$sender.Width-20))/$preview.Width,([Math]::Max(1,$sender.Height-20))/$preview.Height)
+            $w = $preview.Width*$scale; $h = $preview.Height*$scale
+            $x = ($sender.Width-$w)/2; $y = ($sender.Height-$h)/2
+            $bounds = [Drawing.RectangleF]::new($x,$y,$w,$h)
+            $graphics.FillRectangle([Drawing.Brushes]::White,$bounds)
+            if ($preview.Frames -gt 1) {
+                $frame = & $frameAtTime $preview $clock.ElapsedMilliseconds
+                if ($preview.Frame -ne $frame) {
+                    [void]$preview.Image.SelectActiveFrame([Drawing.Imaging.FrameDimension]::Time,$frame)
+                    $preview.Frame = $frame
+                }
+            }
+            $graphics.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::NearestNeighbor
+            $graphics.DrawImage($preview.Image,$bounds)
+            $shadow = [Drawing.Pen]::new([Drawing.Color]::FromArgb(195,0,0,0),3)
+            $line = [Drawing.Pen]::new([Drawing.Color]::White,1)
+            $line.DashStyle = 'Dash'
+            try {
+                for ($i=1; $i -le $state.Vertical; $i++) {
+                    $cut = [single]($x+[Math]::Floor($i*[double]$preview.Width/($state.Vertical+1))*$scale)
+                    $graphics.DrawLine($shadow,$cut,[single]$y,$cut,[single]($y+$h))
+                    $graphics.DrawLine($line,$cut,[single]$y,$cut,[single]($y+$h))
+                }
+                for ($i=1; $i -le $state.Horizontal; $i++) {
+                    $cut = [single]($y+[Math]::Floor($i*[double]$preview.Height/($state.Horizontal+1))*$scale)
+                    $graphics.DrawLine($shadow,[single]$x,$cut,[single]($x+$w),$cut)
+                    $graphics.DrawLine($line,[single]$x,$cut,[single]($x+$w),$cut)
+                }
+            } finally { $line.Dispose(); $shadow.Dispose() }
+        }.GetNewClosure())
+        if ($preview.Frames -gt 1) {
+            $timer.Interval = 30
+            $timer.Add_Tick({
+                if ($preview.Frame -ne (& $frameAtTime $preview $clock.ElapsedMilliseconds)) { $canvas.Invalidate() }
+            }.GetNewClosure())
+            $timer.Start()
+        }
+        & $update
+        if ($dialog.ShowDialog($owner) -eq 'OK') {
+            return @{ Columns=($state.Vertical+1); Rows=($state.Horizontal+1) }
+        }
+    } finally {
+        $timer.Dispose()
+        $dialog.Dispose()
+        Close-GifSelectionImage $preview
+    }
+}
+
 function Show-GridGifSelection($panel, $owner) {
     $folder = (Get-FullPath $panel.Source.Text)
     if (-not [IO.Directory]::Exists($folder)) { throw 'Choose an existing input folder first.' }
     $output = try { Get-FullPath $panel.Target.Text } catch { $null }
     if ($output -and -not [IO.Path]::HasExtension($output)) { $output += $panel.Extension }
-    $names = @(Get-GridInputNames $folder $output ([int]::MaxValue) $panel.Settings.SplitIntoGrids.Checked)
-    if (-not $names.Count) { throw 'There are no GIF, PNG or JPEG files in this folder.' }
+    $physicalNames = @(Get-GridInputNames $folder $output ([int]::MaxValue) $panel.Settings.SplitIntoGrids.Checked)
+    if (-not $physicalNames.Count) { throw 'There are no GIF, PNG or JPEG files in this folder.' }
     $selection = $panel.Settings.GifSelection
-    $state = @{ Checked = [bool[]]::new($names.Count); Anchor = -1; Cache = @{}; FocusedIndex = 0; Columns = 1; CellWidth = 142; Hover = -1 }
-    for ($i = 0; $i -lt $names.Count; $i++) {
-        $state.Checked[$i] = $selection.Folder -ne $folder.TrimEnd('\') -or -not $selection.Excluded.Contains($names[$i])
+    $splits = if ($selection.Folder -eq $folder.TrimEnd('\')) { $selection.Splits.Clone() } else { @{} }
+    $order = if ($selection.Folder -eq $folder.TrimEnd('\')) { $selection.Order }
+    $orderedNames = @(Get-GridSourceOrder $physicalNames $order)
+    $state = @{ Order = $orderedNames; Names = @(Expand-GridInputNames $orderedNames $splits)
+        Anchor = -1; Cache = @{}; FocusedIndex = 0; Columns = 1; CellWidth = 142; Hover = -1 }
+    $state.Checked = [bool[]]::new($state.Names.Count)
+    for ($i = 0; $i -lt $state.Names.Count; $i++) {
+        $state.Checked[$i] = $selection.Folder -ne $folder.TrimEnd('\') -or -not $selection.Excluded.Contains($state.Names[$i])
     }
+
+    $chooseSplit = ${function:Show-GridSplitOptions}
+    $splitParts = ${function:Get-GridInputParts}
+    $readDimensions = ${function:Get-GridImageInfo}
+    $expandNames = ${function:Expand-GridInputNames}
+    $inputPath = ${function:Get-GridInputPath}
+    $inputCrop = ${function:Get-GridInputRectangle}
+    $moveOrder = ${function:Move-GridInputOrder}
+    $releaseImage = ${function:Close-GifSelectionImage}
 
     $selector = New-Object Windows.Forms.Form
     $selector.Text = "Manage input images - $appTitle"
@@ -1850,12 +2271,12 @@ function Show-GridGifSelection($panel, $owner) {
     $layout.ColumnCount = 1
     $layout.RowCount = 3
     [void]$layout.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent', 100)))
-    [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle('Absolute', 38)))
+    [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle('Absolute', 49)))
     [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent', 100)))
     [void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle('Absolute', 39)))
     $selector.Controls.Add($layout)
     $draft = @{}
-    foreach ($name in $names) { $draft[$name] = (Get-GifBackground $folder $name).Clone() }
+    foreach ($name in $state.Names) { $draft[$name] = (Get-GifBackground $folder $name).Clone() }
     $pickPalette = ${function:Select-PaletteColor}
     $pickCustom = ${function:Select-CustomGifColor}
     $getEntries = ${function:Get-PaletteEntries}
@@ -1865,7 +2286,7 @@ function Show-GridGifSelection($panel, $owner) {
     if ($gridCapacity -lt 1) { throw 'Enter positive grid dimensions first.' }
     $editBackground = {
         param([int]$index,[bool]$all)
-        $name = $names[$index]
+        $name = $state.Names[$index]
         $dialog = New-Object Windows.Forms.Form
         $dialog.Text = if ($all) { 'Set all GIF backgrounds' } else { $name }
         $dialog.ClientSize = [Drawing.Size]::new(252,48); $dialog.StartPosition = 'CenterParent'
@@ -1879,7 +2300,7 @@ function Show-GridGifSelection($panel, $owner) {
         if ($answer -notin 'Yes','No') { return }
         try {
                 if ($answer -eq 'No') {
-                    $included = @(for ($k=0; $k -lt $names.Count; $k++) { if ($state.Checked[$k] -or (!$all -and $names[$k] -eq $name)) { $names[$k] } })
+                    $included = @(for ($k=0; $k -lt $state.Names.Count; $k++) { if ($state.Checked[$k] -or (!$all -and $state.Names[$k] -eq $name)) { $state.Names[$k] } })
                     $groups = @(for ($k=0; $k -lt $included.Count; $k += $gridCapacity) {
                         $last = [Math]::Min($k + $gridCapacity,$included.Count) - 1
                         $members = @($included[$k..$last])
@@ -1892,7 +2313,7 @@ function Show-GridGifSelection($panel, $owner) {
                     $hex = & $pickCustom $selector $draft[$name].Hex
                 }
                 if ($hex) {
-                    foreach ($key in $(if ($all) { $names } else { $name })) { $draft[$key].Enabled = $true; $draft[$key].Hex = $hex }
+                    foreach ($key in $(if ($all) { $state.Names } else { $name })) { $draft[$key].Enabled = $true; $draft[$key].Hex = $hex }
                     $selector.Invalidate($true)
                 }
             } catch { [void][Windows.Forms.MessageBox]::Show($selector,$_.Exception.Message,'Background color') }
@@ -1921,7 +2342,7 @@ function Show-GridGifSelection($panel, $owner) {
         $width = [Math]::Max(1, $files.ClientSize.Width - $fileScroll.Width)
         $state.Columns = [Math]::Max(1, [int][Math]::Floor($width / 142))
         $state.CellWidth = [Math]::Max(1, [int][Math]::Floor($width / $state.Columns))
-        $rows = [int][Math]::Ceiling($names.Count / $state.Columns)
+        $rows = [int][Math]::Ceiling($state.Names.Count / $state.Columns)
         $page = [Math]::Max(1, [int][Math]::Floor($files.ClientSize.Height / $tileHeight))
         $fileScroll.Maximum = $rows - 1
         $fileScroll.LargeChange = [Math]::Min($page, $rows)
@@ -1967,46 +2388,86 @@ function Show-GridGifSelection($panel, $owner) {
     $setAll = New-Object Windows.Forms.Button
     $setAll.Text = 'Set all backgrounds...'
     $setAll.Add_Click({ & $editBackground 0 $true; & $state.UpdateTiles }.GetNewClosure())
-    foreach ($action in $selectAll,$clearSelection,$setAll,$applySelection,$cancelSelection) {
+    $splitImages = New-Object Windows.Forms.Button
+    $splitImages.Text = 'Split selected GIF(s)'
+    foreach ($action in $selectAll,$clearSelection,$setAll,$splitImages,$applySelection,$cancelSelection) {
         $action.AutoSize = $false
         $width = [Math]::Max(72,[Windows.Forms.TextRenderer]::MeasureText($action.Text,$action.Font).Width + 18)
         $action.Size = [Drawing.Size]::new($width,28)
     }
     $selectionActions.Controls.AddRange(@($applySelection,$cancelSelection))
-    $imageActions.Controls.AddRange(@($selectAll,$clearSelection,$setAll))
+    $imageActions.Controls.AddRange(@($selectAll,$clearSelection,$setAll,$splitImages))
     foreach ($group in $selectionActions,$imageActions) {
         $group.Width = ($group.Controls | ForEach-Object { $_.Width + $_.Margin.Horizontal } | Measure-Object -Sum).Sum
     }
-    $selector.MinimumSize = [Drawing.Size]::new(($selectionActions.Width + $imageActions.Width + 54),340)
+    $minimumWidth = $selectionActions.Width + $imageActions.Width + 54
+    $selector.MinimumSize = [Drawing.Size]::new($minimumWidth,340)
+    $selector.Width = [Math]::Max($selector.Width,$minimumWidth)
     $controlsByIndex = @{}
+    $disposeTile = {
+        param($row)
+        foreach ($arrow in $row.Tag) { $arrow.Dispose() }
+        $row.Dispose()
+    }.GetNewClosure()
     $state.UpdateTiles = {
         $first = $fileScroll.Value * $state.Columns
-        $limit = [Math]::Min($names.Count,$first + [int][Math]::Ceiling($files.ClientSize.Height / $tileHeight) * $state.Columns)
+        $limit = [Math]::Min($state.Names.Count,$first + [int][Math]::Ceiling($files.ClientSize.Height / $tileHeight) * $state.Columns)
         foreach ($idx in @($controlsByIndex.Keys)) {
-            if ($idx -lt $first -or $idx -ge $limit) { $controlsByIndex[$idx].Dispose(); $controlsByIndex.Remove($idx) }
+            if ($idx -lt $first -or $idx -ge $limit) { & $disposeTile $controlsByIndex[$idx]; $controlsByIndex.Remove($idx) }
         }
         for ($idx=$first; $idx -lt $limit; $idx++) {
             $row = $controlsByIndex[$idx]
             if (!$row) {
                 $row = New-Object Windows.Forms.Panel
                 $check = New-Object Windows.Forms.CheckBox
-                $check.Text = 'Background'; $check.Tag = @{ Background = $draft[$names[$idx]]; Canvas = $files }; $check.Dock = 'Fill'
-                $check.AccessibleName = 'Enable background for ' + $names[$idx]
+                $check.Text = 'Background'; $check.Tag = @{ Background = $draft[$state.Names[$idx]]; Canvas = $files }; $check.Dock = 'Fill'
+                $check.AccessibleName = 'Enable background for ' + $state.Names[$idx]
                 $check.Add_Click({ param($sender,$e)
                     $sender.Tag.Background.Enabled = $sender.Checked; $sender.Tag.Canvas.Invalidate()
                 })
                 $button = New-Object Windows.Forms.Button
                 $button.Text = 'Set...'; $button.Tag = @{ Index = $idx; Edit = $editBackground; State = $state }; $button.Dock = 'Right'; $button.Width = 45
-                $button.AccessibleName = 'Set background for ' + $names[$idx]
+                $button.AccessibleName = 'Set background for ' + $state.Names[$idx]
                 $button.Add_Click({ param($sender,$e)
                     & $sender.Tag.Edit $sender.Tag.Index $false; & $sender.Tag.State.UpdateTiles
                 })
                 $row.Controls.AddRange(@($check,$button)); $files.Controls.Add($row)
+                $name = $state.Names[$idx]
+                $part = & $splitParts $name
+                $row.Tag = @(foreach ($direction in -1,1) {
+                    if ($part -and $direction -lt 0 -and ($part.X -ne 0 -or $part.Y -ne 0)) { continue }
+                    if ($part -and $direction -gt 0 -and ($part.X -ne $part.Columns-1 -or $part.Y -ne $part.Rows-1)) { continue }
+                    $arrow = New-Object Windows.Forms.Button
+                    $arrow.Text = if ($direction -lt 0) { [string][char]0x25C0 } else { [string][char]0x25B6 }
+                    $arrow.TabStop = $false
+                    $arrow.UseVisualStyleBackColor = $true
+                    $arrow.Size = [Drawing.Size]::new(22,24)
+                    $edge = if ($direction -lt 0) { 'left' } else { 'right' }
+                    $source = if ($part) { $part.Source } else { $name }
+                    $arrow.AccessibleName = "Move $source $edge"
+                    $arrow.Tag = @{ Index=$idx; Name=$name; Direction=$direction; State=$state }
+                    $arrow.Enabled = if ($direction -lt 0) { $idx -gt 0 } else { $idx -lt $state.Names.Count-1 }
+                    $arrow.Add_Click({
+                        param($sender,$eventArgs)
+                        $move = $sender.Tag
+                        & $move.State.MoveTile $move.Index $move.Name $move.Direction
+                    })
+                    $files.Controls.Add($arrow)
+                    $tileToolTip.SetToolTip($arrow,$arrow.AccessibleName)
+                    $arrow
+                })
                 $controlsByIndex[$idx] = $row
             }
-            $row.Controls[0].Checked = $draft[$names[$idx]].Enabled
+            $row.Controls[0].Checked = $draft[$state.Names[$idx]].Enabled
             $offset = $idx - $first
-            $row.SetBounds((7 + ($offset % $state.Columns)*$state.CellWidth),(105 + [int][Math]::Floor($offset/$state.Columns)*$tileHeight),($state.CellWidth-15),25)
+            $tileX = ($offset % $state.Columns)*$state.CellWidth
+            $tileY = [int][Math]::Floor($offset/$state.Columns)*$tileHeight
+            $row.SetBounds((7+$tileX),(105+$tileY),($state.CellWidth-15),25)
+            foreach ($arrow in $row.Tag) {
+                $x = if ($arrow.Tag.Direction -lt 0) { $tileX+4 } else { $tileX+$state.CellWidth-4-$arrow.Width }
+                $y = $tileY+[int][Math]::Floor(($tileHeight-$arrow.Height)/2)
+                $arrow.Location = [Drawing.Point]::new($x,$y)
+            }
         }
     }.GetNewClosure()
     $files.Add_SizeChanged($state.UpdateTiles)
@@ -2017,10 +2478,56 @@ function Show-GridGifSelection($panel, $owner) {
     $refresh = {
         $count = 0
         foreach ($included in $state.Checked) { if ($included) { $count++ } }
-        $summary.Text = "$count of $($names.Count) selected. Click a tile to toggle it. Shift-click to include a range."
+        $splitImages.Enabled = $count -gt 0
+        $summary.Text = "$count of $($state.Names.Count) selected. Click to toggle or Shift-click for a range." +
+            [Environment]::NewLine + 'Click a tile edge arrow to move an image. The outer arrows move an entire split group.'
         $summary.AutoEllipsis = $true
-        $files.AccessibleDescription = $summary.Text + ' ' + $names[$state.FocusedIndex]
+        $files.AccessibleDescription = $summary.Text + ' ' + $state.Names[$state.FocusedIndex]
         $files.Invalidate()
+    }.GetNewClosure()
+    $rebuildTiles = {
+        param($included,$affected)
+        $focused = $state.Names[$state.FocusedIndex]
+        foreach ($item in $state.Cache.Values) { & $releaseImage $item }
+        $state.Cache.Clear()
+        foreach ($row in $controlsByIndex.Values) { & $disposeTile $row }
+        $controlsByIndex.Clear()
+        $state.Names = @(& $expandNames $state.Order $splits)
+        $state.Checked = [bool[]]::new($state.Names.Count)
+        $state.FocusedIndex = 0; $state.Anchor = -1; $state.Hover = -1
+        $firstAffected = -1
+        for ($i=0; $i -lt $state.Names.Count; $i++) {
+            $name = $state.Names[$i]
+            $part = & $splitParts $name
+            $original = if ($part) { $part.Source } else { $name }
+            $changed = $affected -and $affected.Contains($original)
+            if (!$draft.ContainsKey($name)) { $draft[$name] = $affected[$original].Clone() }
+            $state.Checked[$i] = $changed -or $included.ContainsKey($name)
+            if ($name -eq $focused) { $state.FocusedIndex = $i }
+            if ($changed -and $firstAffected -lt 0) { $firstAffected = $i }
+        }
+        if ($firstAffected -ge 0) { $state.FocusedIndex = $firstAffected }
+        & $setTileLayout
+        & $state.UpdateTiles
+    }.GetNewClosure()
+    $ensureFocusedTile = {
+        $row = [int][Math]::Floor($state.FocusedIndex / $state.Columns)
+        if ($row -lt $fileScroll.Value) { $fileScroll.Value = $row }
+        elseif ($row -ge $fileScroll.Value + $fileScroll.LargeChange) {
+            $fileScroll.Value = $row - $fileScroll.LargeChange + 1
+        }
+    }.GetNewClosure()
+    $state.MoveTile = {
+        param($index,$name,$direction)
+        if (!(& $moveOrder $state $name $direction)) { return }
+        $included = @{}
+        for ($i=0; $i -lt $state.Names.Count; $i++) {
+            if ($state.Checked[$i]) { $included[$state.Names[$i]] = $true }
+        }
+        $state.FocusedIndex = $index
+        & $rebuildTiles $included $null
+        & $ensureFocusedTile
+        & $refresh
     }.GetNewClosure()
     $changeRow = (Get-Command Set-GifSelectionRow).ScriptBlock
     $tileIndex = {
@@ -2032,8 +2539,9 @@ function Show-GridGifSelection($panel, $owner) {
     $files.Add_MouseClick({
         param($sender, $eventArgs)
         $index = & $tileIndex $eventArgs.X $eventArgs.Y
-        if ($index -ge 0 -and $index -lt $names.Count -and $eventArgs.Button -eq 'Left') {
+        if ($index -ge 0 -and $index -lt $state.Names.Count -and $eventArgs.Button -eq 'Left') {
             $state.FocusedIndex = $index
+            [void]$files.Focus()
             $shift = ([Windows.Forms.Control]::ModifierKeys -band [Windows.Forms.Keys]::Shift) -ne 0
             & $changeRow $state $index $shift
             & $refresh
@@ -2044,7 +2552,7 @@ function Show-GridGifSelection($panel, $owner) {
         $index = & $tileIndex $eventArgs.X $eventArgs.Y
         if ($index -ne $state.Hover) {
             $state.Hover = $index
-            $tileToolTip.SetToolTip($files, $(if ($index -ge 0 -and $index -lt $names.Count) { $names[$index] } else { '' }))
+            $tileToolTip.SetToolTip($files, $(if ($index -ge 0 -and $index -lt $state.Names.Count) { $state.Names[$index] } else { '' }))
         }
     }.GetNewClosure())
     $files.Add_PreviewKeyDown({
@@ -2061,16 +2569,12 @@ function Show-GridGifSelection($panel, $owner) {
             'Up' { $index -= $state.Columns }
             'Down' { $index += $state.Columns }
             'Home' { $index = 0 }
-            'End' { $index = $names.Count - 1 }
+            'End' { $index = $state.Names.Count - 1 }
             default { return }
         }
         $eventArgs.SuppressKeyPress = $true
-        $state.FocusedIndex = [Math]::Max(0, [Math]::Min($names.Count - 1, $index))
-        $row = [int][Math]::Floor($state.FocusedIndex / $state.Columns)
-        if ($row -lt $fileScroll.Value) { $fileScroll.Value = $row }
-        elseif ($row -ge $fileScroll.Value + $fileScroll.LargeChange) {
-            $fileScroll.Value = $row - $fileScroll.LargeChange + 1
-        }
+        $state.FocusedIndex = [Math]::Max(0, [Math]::Min($state.Names.Count - 1, $index))
+        & $ensureFocusedTile
         & $refresh
     }.GetNewClosure())
     $selectAll.Add_Click({
@@ -2087,15 +2591,43 @@ function Show-GridGifSelection($panel, $owner) {
 
     $clock = [Diagnostics.Stopwatch]::StartNew()
     $loadImage = (Get-Command Get-GifSelectionImage).ScriptBlock
-    $releaseImage = (Get-Command Close-GifSelectionImage).ScriptBlock
     $frameAtTime = (Get-Command Get-GifSelectionFrame).ScriptBlock
+    $splitImages.Add_Click({
+        $chosen = [ordered]@{}
+        $included = @{}
+        for ($i=0; $i -lt $state.Names.Count; $i++) {
+            if (!$state.Checked[$i]) { continue }
+            $name = $state.Names[$i]
+            $part = & $splitParts $name
+            $original = if ($part) { $part.Source } else { $name }
+            $included[$name] = $true
+            if (!$chosen.Contains($original)) { $chosen[$original] = $draft[$name] }
+        }
+        if (!$chosen.Count) { return }
+        try {
+            $width = [int]::MaxValue; $height = [int]::MaxValue
+            foreach ($name in $chosen.Keys) {
+                $size = & $readDimensions (& $inputPath $folder $name) $false
+                $width = [Math]::Min($width,$size.Width)
+                $height = [Math]::Min($height,$size.Height)
+            }
+            $firstSource = @($chosen.Keys)[0]
+            $recipe = & $chooseSplit $selector (& $inputPath $folder $firstSource) $width $height $splits[$firstSource]
+            if (!$recipe) { return }
+            foreach ($name in $chosen.Keys) {
+                if ($recipe.Columns -eq 1 -and $recipe.Rows -eq 1) { $splits.Remove($name) } else { $splits[$name] = $recipe }
+            }
+            & $rebuildTiles $included $chosen
+            & $refresh
+        } catch { [void][Windows.Forms.MessageBox]::Show($selector,$_.Exception.Message,'Split selected images') }
+    }.GetNewClosure())
     $files.Add_Paint({
         param($sender, $eventArgs)
         $graphics = $eventArgs.Graphics
         $graphics.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::NearestNeighbor
         $first = $fileScroll.Value * $state.Columns
         $visibleRows = [int][Math]::Ceiling($sender.ClientSize.Height / $tileHeight)
-        $last = [Math]::Min($names.Count, $first + $visibleRows * $state.Columns)
+        $last = [Math]::Min($state.Names.Count, $first + $visibleRows * $state.Columns)
         for ($index = $first; $index -lt $last; $index++) {
             $offset = $index - $first
             $left = 4 + ($offset % $state.Columns) * $state.CellWidth
@@ -2109,7 +2641,7 @@ function Show-GridGifSelection($panel, $owner) {
             $flag = if ($state.Checked[$index]) { [Windows.Forms.ButtonState]::Checked } else { [Windows.Forms.ButtonState]::Normal }
             [Windows.Forms.ControlPaint]::DrawCheckBox($graphics, [Drawing.Rectangle]::new(($left + 6), ($top + 6), 15, 15), $flag)
             if (-not $state.Cache.ContainsKey($index)) {
-                try { $state.Cache[$index] = & $loadImage (Join-Path $folder $names[$index]) }
+                try { $state.Cache[$index] = & $loadImage (& $inputPath $folder $state.Names[$index]) }
                 catch { $state.Cache[$index] = $null }
             }
             $item = $state.Cache[$index]
@@ -2120,16 +2652,17 @@ function Show-GridGifSelection($panel, $owner) {
                         [void]$item.Image.SelectActiveFrame([Drawing.Imaging.FrameDimension]::Time, $frame)
                         $item.Frame = $frame
                     }
-                    $ratio = [Math]::Min(($width - 16) / $item.Width, 60.0 / $item.Height)
-                    $w = $item.Width * $ratio
-                    $h = $item.Height * $ratio
+                    $crop = & $inputCrop $state.Names[$index] $item.Width $item.Height
+                    $ratio = [Math]::Min(($width - 50) / $crop.Width, 60.0 / $crop.Height)
+                    $w = $crop.Width * $ratio
+                    $h = $crop.Height * $ratio
                     $imageRect = [Drawing.RectangleF]::new(($left + ($width - $w)/2),($top + 18 + (60 - $h)/2),$w,$h)
-                    $bg = $draft[$names[$index]]
+                    $bg = $draft[$state.Names[$index]]
                     if ($bg.Enabled) {
                         $fill = [Drawing.SolidBrush]::new([Drawing.ColorTranslator]::FromHtml('#' + $bg.Hex))
                         try { $graphics.FillRectangle($fill,$imageRect) } finally { $fill.Dispose() }
                     }
-                    $graphics.DrawImage($item.Image,$imageRect)
+                    $graphics.DrawImage($item.Image,$imageRect,[Drawing.RectangleF]$crop,[Drawing.GraphicsUnit]::Pixel)
                 } catch {
                     & $releaseImage $item
                     $state.Cache[$index] = $null
@@ -2140,7 +2673,7 @@ function Show-GridGifSelection($panel, $owner) {
             }
             $textBounds = [Drawing.Rectangle]::new(($left + 5), ($top + 79), ($width - 10), 20)
             $flags = [Windows.Forms.TextFormatFlags]'HorizontalCenter, EndEllipsis, SingleLine, NoPrefix'
-            [Windows.Forms.TextRenderer]::DrawText($graphics, $names[$index], $sender.Font, $textBounds, [Drawing.SystemColors]::WindowText, $flags)
+            [Windows.Forms.TextRenderer]::DrawText($graphics, $state.Names[$index], $sender.Font, $textBounds, [Drawing.SystemColors]::WindowText, $flags)
         }
     }.GetNewClosure())
     $animation = New-Object Windows.Forms.Timer
@@ -2164,11 +2697,13 @@ function Show-GridGifSelection($panel, $owner) {
     $animation.Start()
     try {
         if ($selector.ShowDialog($owner) -ne 'OK') { return $false }
-        foreach ($name in $names) { $gifBackgrounds[(Join-Path $folder $name)] = $draft[$name] }
+        foreach ($name in $state.Names) { $gifBackgrounds[(Get-GridInputKey $folder $name)] = $draft[$name] }
         $selection.Folder = $folder.TrimEnd('\')
+        $selection.Splits = $splits
+        $selection.Order = $state.Order
         $selection.Excluded.Clear()
-        for ($i = 0; $i -lt $names.Count; $i++) {
-            if (-not $state.Checked[$i]) { [void]$selection.Excluded.Add($names[$i]) }
+        for ($i = 0; $i -lt $state.Names.Count; $i++) {
+            if (-not $state.Checked[$i]) { [void]$selection.Excluded.Add($state.Names[$i]) }
         }
         return $true
     } finally {
@@ -2425,7 +2960,7 @@ function Get-GridVideoEncoding($settings,[bool]$webm,[bool]$transparent,[long]$w
     @('-preset','slow','-movflags','+faststart')
 }
 
-function Get-Arguments($panel, [string]$source, [string]$target, [string]$filterOutput = $target, [string[]]$gridNames, $batchOptions, $sharedMatch, [bool]$forPreview = $false, $previewEncoding = $null) {
+function Get-Arguments($panel, [string]$source, [string]$target, [string]$filterOutput = $target, [string[]]$gridNames, $batchOptions, $sharedMatch, [bool]$forPreview = $false, $previewEncoding = $null, [long[]]$gridSlots) {
     $settings = $panel.Settings
     $clone = 0
     if ($panel.Check -and $panel.Check.Checked) {
@@ -2489,13 +3024,16 @@ function Get-Arguments($panel, [string]$source, [string]$target, [string]$filter
             $height = [long]$rows * $tile + 2 * $outerExtra
             if ($width -gt 32767 -or $height -gt 32767) { throw 'Output width and height must each be 32,767 px or less.' }
             $layout = Get-GridTileLayout $settings $columns $rows
-            $names = if ($gridNames) { $gridNames } else { @(Get-GridSelectedNames $panel $source $filterOutput $layout.Capacity) }
-            $names = @($names | Where-Object { $_ })
+            if (!$gridNames) {
+                $firstBatch = Get-GridBatches $panel $source $filterOutput | Select-Object -First 1
+                if ($firstBatch) { $gridNames = $firstBatch.Names; $gridSlots = $firstBatch.Slots }
+            }
+            $names = @($gridNames | Where-Object { $_ })
             if (-not $names.Count) { throw 'No images are selected. Add GIF, PNG or JPEG files or change the selection.' }
-            $slots = @(Get-GridTileIndices $layout $names.Count)
+            $slots = if ($gridSlots) { ,$gridSlots } else { ,@(Get-GridTileIndices $layout $names.Count) }
             if ($slots.Count -ne $names.Count) { throw 'The selected images do not fit the active tiles.' }
             $timings = @(foreach ($name in $names) {
-                try { (Get-GridPaletteInfo ([IO.FileInfo](Join-Path $source $name))).Timing }
+                try { (Get-GridPaletteInfo ([IO.FileInfo](Get-GridInputPath $source $name))).Timing }
                 catch { throw "Could not read image frames from $name." }
             })
             $frameCounts = @($timings | ForEach-Object { $_.Frames })
@@ -2522,9 +3060,9 @@ function Get-Arguments($panel, [string]$source, [string]$target, [string]$filter
                 $scaler = 'neighbor'
                 $crop = ''
                 $applyAntialias = $settings.Antialias.Text -ne 'Off' -and ($timings[$i].Still -or $settings.AntialiasGifs.Checked)
-                if ($applyAntialias -or ($timings[$i].Still -and $settings.FillStillTiles.Checked)) {
-                    $inputInfo = Get-GridPaletteInfo ([IO.FileInfo](Join-Path $source $names[$i]))
-                    $rect = Get-GridImageSourceRectangle $settings $inputInfo.Width $inputInfo.Height ([bool]$timings[$i].Still)
+                if ((Get-GridInputParts $names[$i]) -or $applyAntialias -or ($timings[$i].Still -and $settings.FillStillTiles.Checked)) {
+                    $inputInfo = Get-GridPaletteInfo ([IO.FileInfo](Get-GridInputPath $source $names[$i]))
+                    $rect = Get-GridImageSourceRectangle $settings $inputInfo.Width $inputInfo.Height ([bool]$timings[$i].Still) $names[$i]
                     if ($rect.Width -ne $inputInfo.Width -or $rect.Height -ne $inputInfo.Height) {
                         $crop = "crop=$($rect.Width):$($rect.Height):$($rect.X):$($rect.Y):exact=1,"
                     }
@@ -2603,7 +3141,7 @@ function Get-Arguments($panel, [string]$source, [string]$target, [string]$filter
                 $filter += '[v]'
             }
             for ($i = 0; $i -lt $names.Count; $i++) {
-                $filename = Join-Path $source $names[$i]
+                $filename = Get-GridInputPath $source $names[$i]
                 if ($timings[$i].Still) {
                     @('-f','image2','-pattern_type','none','-loop','1','-framerate',$targetRateText,'-i',$filename)
                     continue
@@ -2613,7 +3151,7 @@ function Get-Arguments($panel, [string]$source, [string]$target, [string]$filter
                     $inputRate = if ($rates.Numerator) { "$($rates.Numerator)/$($rates.Denominator)" } else { [string]$fps }
                     @('-r',$inputRate)
                 } elseif ($timings[$i].Nominal -and $clock.Numerator % ($clock.Denominator*$timings[$i].Nominal) -eq 0) { @('-r',"$($timings[$i].Nominal)") }
-                @('-i',(Join-Path $source $names[$i]))
+                @('-i',$filename)
             }
             @('-filter_complex', $filter, '-map', '[v]')
             if ($exportGif) {
@@ -3351,14 +3889,14 @@ function Start-Conversion($panel, [bool]$overwriteWithoutPrompt = $false) {
                 Assert-OutputFilename $final
                 $staged = Join-Path $stagePath $filename
                 $options = if (!$individualGif.Checked) { $batchSession.Shared } else { $batches[$index].Options }
-                $arguments = @(Get-Arguments $panel $source $staged $target $batches[$index].Names $options $sharedMatch)
+                $arguments = @(Get-Arguments $panel $source $staged $target $batches[$index].Names $options $sharedMatch -gridSlots $batches[$index].Slots)
                 @{ Staged = $staged; Target = $final; Info = (New-ConversionProcessInfo $arguments) }
             }
         } else {
             $staged = Join-Path $stagePath ([IO.Path]::GetFileName($target))
             if ($panel.Mode -eq 'grid' -and $batches.Count) {
                 $options = if (!$individualGif.Checked) { $batchSession.Shared } else { $batches[0].Options }
-                $arguments = @(Get-Arguments $panel $source $staged $target $batches[0].Names $options $sharedMatch)
+                $arguments = @(Get-Arguments $panel $source $staged $target $batches[0].Names $options $sharedMatch -gridSlots $batches[0].Slots)
             } else { $arguments = @(Get-Arguments $panel $source $staged $target) }
             @{ Staged = $staged; Target = $target; Info = (New-ConversionProcessInfo $arguments) }
         }
@@ -8581,7 +9119,11 @@ namespace AnimationTools
 '@
         Add-Type -TypeDefinition $reelSource -ReferencedAssemblies 'System.dll','System.Core.dll','System.Drawing.dll','System.Windows.Forms.dll','System.Numerics.dll','System.Web.Extensions.dll'
     }
-    $reelInputs = [AnimationTools.ReelInput[]]@(foreach ($name in $names) {
+    $reelNames = @($names | ForEach-Object {
+        $split = Get-GridInputParts $_
+        if ($split) { $split.Source } else { $_ }
+    } | Select-Object -Unique)
+    $reelInputs = [AnimationTools.ReelInput[]]@(foreach ($name in $reelNames) {
         $path = Join-Path $folder $name
         $file = [IO.FileInfo]$path
         $info = Get-GridPaletteInfo $file
@@ -8600,7 +9142,7 @@ namespace AnimationTools
             $options = if ($individualGif.Checked) { $selectedBatch.Options } else { $batchSession.Shared }
             $match = if (!$individualGif.Checked -and $grid.Extension -eq '.gif') { $batchSession.SharedMatch }
             $placeholder = '__GRID_REEL_TARGET__'
-            $reelGridArguments = @(Get-Arguments $grid $previewCache.Folder $placeholder $placeholder $selectedBatch.Names $options $match)
+            $reelGridArguments = @(Get-Arguments $grid $previewCache.Folder $placeholder $placeholder $selectedBatch.Names $options $match -gridSlots $selectedBatch.Slots)
         }
     } catch { $reelGridError = $_.Exception.GetBaseException().Message }
     $script:demoReelWindow = [AnimationTools.ReelWindow]::new($appVersion,$ffmpeg,$directory,$reelInputs,(2*$padding),
@@ -9541,6 +10083,8 @@ if ($mode -eq 'grid') {
     })
     $grid.Settings.GifSelection = @{
         Folder = ''
+        Splits = @{}
+        Order = @()
         Excluded = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     }
     $selectGifs = New-Object Windows.Forms.Button
@@ -9932,7 +10476,7 @@ if ($mode -eq 'grid') {
             }
             $tempOutput = $encoded.BasePath + $grid.Extension
             $encodingInfo = @{}
-            $arguments = @(Get-Arguments $grid $previewCache.Folder $tempOutput $grid.Target.Text $batch.Names $options $match $true $encodingInfo)
+            $arguments = @(Get-Arguments $grid $previewCache.Folder $tempOutput $grid.Target.Text $batch.Names $options $match $true $encodingInfo -gridSlots $batch.Slots)
             $key = @($previewCache.Folder; $previewCache.ImageKeys; $arguments) -join '|'
             if ($key -ne $encoded.Key) {
                 Clear-EncodedPreview
@@ -10022,7 +10566,7 @@ if ($mode -eq 'grid') {
 
     function Get-GridMiniature([string]$name) {
         if (-not $previewCache.Miniatures.ContainsKey($name)) {
-            try { $previewCache.Miniatures[$name] = Get-GridImageInfo (Join-Path $previewCache.Folder $name) $true }
+            try { $previewCache.Miniatures[$name] = Get-GridImageInfo (Get-GridInputPath $previewCache.Folder $name) $true }
             catch { $previewCache.Miniatures[$name] = $null }
         }
         return $previewCache.Miniatures[$name]
@@ -10116,7 +10660,7 @@ if ($mode -eq 'grid') {
                             $previewCache.Miniatures[$names[$i]] = $null
                             continue
                         }
-                        $sourceRect = Get-GridImageSourceRectangle $settings $item.Width $item.Height ([bool]$item.Timing.Still)
+                        $sourceRect = Get-GridImageSourceRectangle $settings $item.Width $item.Height ([bool]$item.Timing.Still) $names[$i]
                         $longest = [Math]::Max($sourceRect.Width,$sourceRect.Height)
                         $w = [Math]::Max(1, [Math]::Round($size * $sourceRect.Width / $longest, [MidpointRounding]::AwayFromZero))
                         $h = [Math]::Max(1, [Math]::Round($size * $sourceRect.Height / $longest, [MidpointRounding]::AwayFromZero))
@@ -10125,7 +10669,7 @@ if ($mode -eq 'grid') {
                         $slot = $batch.Slots[$i]
                         $gifLeft = $extra + ($slot % $columns) * $tile + $pad + $dx
                         $gifTop = $extra + [Math]::Floor($slot / $columns) * $tile + $pad + $dy
-                        $custom = $gifBackgrounds[(Join-Path $previewCache.Folder $names[$i])]
+                        $custom = $gifBackgrounds[(Get-GridInputKey $previewCache.Folder $names[$i])]
                         if ($custom.Enabled) {
                             $fill = [Drawing.SolidBrush]::new([Drawing.ColorTranslator]::FromHtml('#' + $custom.Hex))
                             try { $graphics.FillRectangle($fill,[single]($left+($gifLeft-$dx)*$scale),[single]($top+($gifTop-$dy)*$scale),[single]($size*$scale),[single]($size*$scale)) } finally { $fill.Dispose() }
@@ -10211,7 +10755,7 @@ if ($mode -eq 'grid') {
         }
         $names = @($names | Where-Object { $_ })
         $signatures = @(foreach ($name in $names) {
-            $file = [IO.FileInfo](Join-Path $previewCache.Folder $name)
+            $file = [IO.FileInfo](Get-GridInputPath $previewCache.Folder $name)
             "$name/$($file.Length)/$($file.LastWriteTimeUtc.Ticks)"
         })
         if (($signatures -join '|') -cne ($previewCache.ImageKeys -join '|')) {
@@ -10220,7 +10764,7 @@ if ($mode -eq 'grid') {
             $previewCache.Items = @(for ($i=0; $i -lt $names.Count; $i++) {
                 $key = $signatures[$i]
                 if ($previous[$key]) { $previous[$key]; $previous.Remove($key) }
-                else { try { Get-GridImageInfo (Join-Path $previewCache.Folder $names[$i]) $true } catch { $null } }
+                else { try { Get-GridImageInfo (Get-GridInputPath $previewCache.Folder $names[$i]) $true } catch { $null } }
             })
             foreach ($item in $previous.Values) { Close-GifSelectionImage $item }
             $previewCache.ImageKeys = $signatures
@@ -10254,6 +10798,7 @@ if ($mode -eq 'grid') {
                 $output = Get-FullPath $grid.Target.Text
                 if (-not [IO.Path]::HasExtension($output)) { $output += $grid.Extension }
                 $availableNames = @(Get-GridInputNames $folder $output ([int]::MaxValue) $splitIntoGrids.Checked)
+                $availableNames = @(Expand-GridInputNames $availableNames $selection.Splits)
                 $selectedCount = @($availableNames | Where-Object { -not $selection.Excluded.Contains($_) }).Count
                 if ($selectedCount -lt $availableNames.Count) {
                     $selectionCount.Text = "$selectedCount of $($availableNames.Count) images currently selected"
@@ -10296,7 +10841,7 @@ if ($mode -eq 'grid') {
         }
         foreach ($key in @($previewCache.Miniatures.Keys)) {
             $item = $previewCache.Miniatures[$key]
-            $file = [IO.FileInfo](Join-Path $folder $key)
+            $file = [IO.FileInfo](Get-GridInputPath $folder $key)
             if (!$item -or !$file.Exists -or $item.Stamp -ne $file.LastWriteTimeUtc.Ticks -or $item.Length -ne $file.Length) {
                 Close-GifSelectionImage $item
                 $previewCache.Miniatures.Remove($key)
@@ -10315,7 +10860,7 @@ if ($mode -eq 'grid') {
             $timings = @(foreach ($group in $batches) {
                 $groupTiming = @(foreach ($name in $group.Names) {
                     [void](Get-GifBackground $folder $name)
-                    (Get-GridPaletteInfo ([IO.FileInfo](Join-Path $folder $name))).Timing
+                    (Get-GridPaletteInfo ([IO.FileInfo](Get-GridInputPath $folder $name))).Timing
                 })
                 $group.Clock = Get-NativeClock $groupTiming
                 $groupTiming
@@ -10394,7 +10939,7 @@ if ($mode -eq 'grid') {
         }
         $options = if ($individualGif.Checked) { $batch.Options } else { $batchSession.Shared }
         $match = if (!$individualGif.Checked -and $grid.Extension -eq '.gif') { $batchSession.SharedMatch }
-        $arguments = @(Get-Arguments $grid $source $output $target $batch.Names $options $match)
+        $arguments = @(Get-Arguments $grid $source $output $target $batch.Names $options $match -gridSlots $batch.Slots)
         $rawTokens = @($ffmpeg; Get-FFmpegProcessArguments $arguments)
         $tokens = @($rawTokens | ForEach-Object {
             if ($_ -match '^[a-z0-9_.:/\\@=+\-]+$') { $_ } else { Quote-Argument $_ }
@@ -10919,7 +11464,7 @@ public static class GridCommandDiff {
                 $index = if ($batch) { $batch.SlotToImage[$slot] }
                 $item = if ($null -ne $index -and $index -lt $previewCache.Items.Count) { $previewCache.Items[$index] }
                 if (!$showEncoded -and $item -and $inner -ge 5) {
-                    $custom = $gifBackgrounds[(Join-Path $previewCache.Folder $previewCache.Names[$index])]
+                    $custom = $gifBackgrounds[(Get-GridInputKey $previewCache.Folder $previewCache.Names[$index])]
                     if ($custom.Enabled) {
                         $fill = [Drawing.SolidBrush]::new([Drawing.ColorTranslator]::FromHtml('#' + $custom.Hex))
                         try { $graphics.FillRectangle($fill,[single]($left+$inset),[single]($top+$inset),[single]$inner,[single]$inner) } finally { $fill.Dispose() }
@@ -10929,7 +11474,7 @@ public static class GridCommandDiff {
                         [void]$item.Image.SelectActiveFrame([Drawing.Imaging.FrameDimension]::Time, $frame)
                         $item.Frame = $frame
                     }
-                    $sourceRect = Get-GridImageSourceRectangle $settings $item.Width $item.Height ([bool]$item.Timing.Still)
+                    $sourceRect = Get-GridImageSourceRectangle $settings $item.Width $item.Height ([bool]$item.Timing.Still) $previewCache.Names[$index]
                     $longest = [Math]::Max($sourceRect.Width,$sourceRect.Height)
                     $w = [Math]::Max(1, [Math]::Round($size * $sourceRect.Width / $longest, [MidpointRounding]::AwayFromZero))
                     $h = [Math]::Max(1, [Math]::Round($size * $sourceRect.Height / $longest, [MidpointRounding]::AwayFromZero))

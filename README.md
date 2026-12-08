@@ -68,6 +68,13 @@ Open a folder of GIF, PNG, JPG or JPEG files. The tool sorts by filename, places
 - **Animated preview.** Dock or detach the preview, switch among grids, and compare rendered output with the source. Toggle the background swatch, overall dimensions and tile measurements. Hold the export-view button for a guide-free preview. See frames, FPS, loop time, total duration and file size or an estimate.
 - **FFmpeg command.** Open a live, copyable Windows Command Prompt command for the current grid. Input groups are color-coded, and edits briefly highlight changes.
 
+### Splitting and ordering grid inputs
+
+- Open **Manage input images**, select GIF, PNG or JPEG files and click **Split selected GIF(s)**. The animated preview shows the first selected input. Use the controls above the preview for vertical cuts and the controls on the left for horizontal cuts. Two vertical cuts and one horizontal cut create six tiles in a 3×2 group.
+- Split pieces keep the original timing and stay together wherever the grid has room. Oversized groups wrap. **Reset cuts** restores the unsplit image after applying.
+- Use the arrows on a tile’s left and right edges to move it. For split groups, the left arrow appears on the first piece and the right arrow on the last piece. Either arrow moves the whole group. The checkboxes keep their state.
+- Click **Apply** to commit splits and ordering for the current tool session. Source files remain unchanged.
+
 ### Demo Reels
 
 Open **Create Demo Reel Video** from the Grid window. Select a template, adjust the reel in the live preview, and export to MP4 or WebM.
