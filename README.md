@@ -1,51 +1,71 @@
-# Animation Tools
+# FFmpeg GIF Toolbox
 
-Windows tools for extracting animation frames, converting PNG sequences or GIFs to MP4, and combining GIFs into shareable animated grids.
+FFmpeg GIF Toolbox is a Windows app for extracting animation frames, converting PNG sequences and GIFs to video, and turning folders of GIFs and still images into animated grids and demo reels. Everything starts from one batch file.
 
-## Windows setup
+## Quick start
 
-1. Download and extract the toolbox ZIP for your version from [GitHub Releases](https://github.com/DrakeHamString/ffmpeg-gif-toolbox/releases).
-2. Use the [official FFmpeg download page](https://ffmpeg.org/download.html#build-windows) and choose a Windows build. The FFmpeg project publishes source code and lists third-party Windows builds. One option is the [Windows essentials ZIP from Gyan](https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip).
-3. Extract `bin\ffmpeg.exe` from that archive and place it beside `animation_tools.bat`. Keep `env.yaml` beside the batch file if the version includes it.
-4. Double-click `animation_tools.bat`. You can also drop a supported input file onto it.
+1. Download [animation_tools.bat](animation_tools.bat) using GitHub’s download button and save it in a writable folder.
+2. Double-click the batch file. It creates `env.yaml` beside itself with the default settings.
+3. If `ffmpeg.exe` is missing, approve the FFmpeg Essentials download when prompted. The app shows the archive size and download source, checks the published SHA-256 checksum, and keeps only `ffmpeg.exe` beside the batch. An existing executable is reused.
+4. Choose a tool from the launcher. Use the file and folder pickers, or drop an input onto the launcher or a tool button. Choose the output path and click **Run**.
 
-Start the latest release with [animation_tools.bat](0.10/animation_tools.bat). Run the batch file from an older version folder to use that release and its settings. The [cumulative changelog](0.10/CHANGELOG.md) covers the project from the first combined interface onward.
+The app uses Windows PowerShell, Windows Forms and FFmpeg. It needs no installer or administrator access in a writable folder. First-run downloading requires internet access. For offline or manual setup, extract `ffmpeg.exe` from a Windows build and place it next to the batch. [Official FFmpeg download page](https://ffmpeg.org/download.html#build-windows) · [Gyan Windows builds](https://www.gyan.dev/ffmpeg/builds/)
 
-| Version | Berlin time | Main change | Source |
-|---|---|---|---|
-| [0.1](0.1/CHANGELOG.md) | 2026-12-05 09:06:08 | First combined interface | Reconstructed from a startup test. Originally in German, later translated for the archive. |
-| [0.2](0.2/CHANGELOG.md) | 2026-12-05 09:57:28 | English interface and grid layout | Original batch file from the initial script folder |
-| [0.3](0.3/CHANGELOG.md) | 2026-12-05 12:14:59 | Buffered animated preview | Reconstructed from a preview test |
-| [0.4](0.4/CHANGELOG.md) | 2026-12-05 12:49:31 | Home window and independent tools | Complete batch file |
-| [0.5](0.5/CHANGELOG.md) | 2026-12-05 16:26:37 | Multiple grids, GIF selection and YAML settings | Complete batch file |
-| [0.6](0.6/CHANGELOG.md) | 2026-12-05 16:46:24 | Window startup and resizing | Reconstructed from a window test |
-| [0.7](0.7/CHANGELOG.md) | 2026-12-06 12:25:30 | Dockable preview and GIF settings | Original snapshot immediately before the archive was created |
-| [0.8](0.8/CHANGELOG.md) | 2026-12-06 16:02:56 | Versioned project archive | First release numbered at publication |
-| [0.9](0.9/CHANGELOG.md) | 2026-12-06 16:11:27 | English documentation, archive texts and release tools | Published release |
-| [0.10](0.10/CHANGELOG.md) | 2026-12-06 16:41:32 | Native GIF timing, palette-aware backgrounds and input management | Release snapshot |
+To update, replace the batch in the same folder. The app migrates `env.yaml`, keeping existing settings and Reel profiles while adding missing defaults. If YAML validation fails, startup offers a backed-up reset, temporary defaults, or cancellation. Edit the English settings file to change defaults between sessions.
 
-Historical timestamps come from the surviving files. Where an intermediate batch file was unavailable, the changelog identifies the test or preview that records the change. Versions 0.1–0.4 store their defaults in the batch file. The archived YAML files for 0.5 and 0.6 were generated from those versions’ embedded defaults.
+## Feature list
 
-## Grid timing and backgrounds
+### Launcher and shared controls
 
-Leave **From GIFs** checked to preserve input timing. When rates differ, choose **Keep original timing** to synchronize complete loops, or click a detected rate to apply it to every GIF. Clear **From GIFs** to enter a rate manually. With three frames at 6 FPS and two at 4 FPS, one shared loop lasts half a second and contains six frames at 12 FPS. **Interpolate frames** applies the selected method to each input at the target FPS.
+- Four independent tool windows can stay open at the same time. The launcher accepts drag-and-drop input and passes it to the selected tool.
+- Input and output pickers, editable paths, suggested output names, and confirmation before creating missing output folders or overwriting files. The Grid tool also offers a direct overwrite action.
+- Compact numeric inputs, validation, color pickers and editable HEX values where applicable, plus focused FFmpeg error dialogs.
 
-Use **Palette...** beside **Background Color** to choose a color already present in every grid. Enable **Edit each grid separately** to choose from the selected grid instead. **Manage input GIFs...** lets you click a tile to edit its square background. A six-digit hexadecimal suffix such as `walk_FFA040.gif` enables that color automatically. Clear the individual background checkbox to use the grid background. After renaming or replacing files, click **Refresh**.
+### Animation to PNG Frames
 
-## Shared FFmpeg executable
+- Extract numbered PNG frames from animation and video inputs using FFmpeg.
+- Keep source timing when extracting frames and preserve transparency where present.
+- Choose the output folder and base filename for the numbered sequence.
 
-Each version folder contains an NTFS hard link named `ffmpeg.exe` pointing to the same file as the executable in the project root. The tools find FFmpeg next to their batch file. Windows Explorer can count its size once per path when displaying folder totals. To list the links, run `fsutil hardlink list ffmpeg.exe` from the project root.
+### PNG Sequence to MP4
 
-Copying or unpacking version folders can create separate copies. To restore a missing link on a new NTFS volume, put one copy of FFmpeg in the project root, then run the following command for the appropriate version. Editing the executable through any hard link changes the file used by every linked version.
+- Select the first numbered PNG. Keep the remaining files in the same folder with the same numbering scheme and consecutive numbers.
+- Set output size, FPS, proportional padding and background color. Rectangular inputs keep their aspect ratio and are centered on the square canvas.
+- Optionally hold the final frame by appending copies. Choose the default H.264 encoder or AV1.
 
-```powershell
-New-Item -ItemType HardLink -Path .\0.10\ffmpeg.exe -Target (Resolve-Path .\ffmpeg.exe)
-```
+### GIF to MP4
 
-## Create a release
+- Convert a single animated GIF to MP4 and composite transparent areas over a configurable background color.
+- Optionally append copies of the final frame. Choose the default H.264 encoder or AV1.
 
-Edit and test the batch file and YAML in the project root. Run the release script with one English entry per change. It creates the next numbered folder, copies the batch file and settings, links FFmpeg and appends the new entries to the previous changelog with a Berlin timestamp. Then add the release to the table above and update the links to the latest release.
+### GIF Grid
 
-```powershell
-.\New-Version.ps1 -Changes 'First change', 'Second change'
-```
+Open a folder of GIF, PNG, JPG or JPEG files. The tool sorts by filename, places the selected media into the grid, and keeps still images on screen throughout the animation.
+
+- **Layout.** Choose rows, columns, image size and padding. Match outer padding to the gaps, set horizontal and vertical alignment, or reserve empty cells with **Custom Layout**. Fit mixed aspect ratios or crop still images to fill their tiles. Illustrated anti-aliasing methods can apply to downscaled stills and optionally to GIFs.
+- **Input management.** Browse animated tiles and select files using individual, range or bulk selection. Set a background for one input or all inputs using a color picker, HEX code or palette. A six-digit HEX suffix in a filename can supply a background automatically.
+- **Multiple grids.** Split larger selections into numbered grids. The preview lists every grid and lets you choose which ones to export. Preserve the original numbers when skipping grids or renumber the exports consecutively. Number padding follows the grid count.
+- **Timing.** Preserve GIF frame delays, including mixed or fractional rates, or enter a uniform rate. The grid repeats inputs to a shared loop. Optional interpolation offers different methods and a target FPS. MP4 and WebM support a repeat count, and final-frame cloning adds a hold at the end.
+- **Formats and transparency.** Export MP4, GIF or WebM. MP4 uses an opaque background. WebM supports graded alpha, and GIF uses a single transparent palette entry. Enter the global background as RGB or RRGGBBAA in HEX. Transparent backgrounds disable MP4. Video settings include lossless, constant quality/CRF, target bitrate and AV1 where compatible.
+- **GIF encoding.** Match color limits to the source palettes, inspect the distinct-color count and dithering guidance, or choose an explicit limit and palette mode. The dithering selector shows visual examples. Global or per-grid GIF settings have independent saved state during the session and can be reset to the detected defaults.
+- **Palette editing.** Browse palette swatches, including colors shared by all grids. Select a hue range in a color histogram, or select individual sampled colors for small palettes. Use a minimum frequency to reduce the number of displayed candidates. Preview a selection once or live before applying it.
+- **Animated preview.** Dock or detach the preview, switch among grids, and compare rendered output with the source. Toggle the background swatch, overall dimensions and tile measurements. Hold the export-view button for a guide-free preview. See frames, FPS, loop time, total duration and file size or an estimate.
+- **FFmpeg command.** Open a live, copyable Windows Command Prompt command for the current grid. Input groups are color-coded, and edits briefly highlight changes.
+
+### Demo Reels
+
+Open **Create Demo Reel Video** from the Grid window. Select a template, adjust the reel in the live preview, and export to MP4 or WebM.
+
+- **Templates.** Filmstrip, Double filmstrip, Diagonal wall, Grid and Custom Video Input. The Grid template uses the currently selected grid and its settings. Custom Video Input sequences one or more clips and supports source or custom dimensions, aspect lock, crop-to-fill and stretch.
+- **Layout and artwork.** Animated template thumbnails, draggable strip and main-image layout, strip angle and size, linked positions and frames for double strips, diagonal row stagger, wall opacity and corner vignette. Adjust or hide the frame, or use a custom PNG/GIF overlay. Add a translucent copy of the active image behind the main image with optional size and position variation. The main image can use colored shadow or glow with adjustable reach, intensity and style.
+- **Backgrounds and transitions.** Solid color, PNG/JPEG, looping video or GIF, or a transparent WebM background. Choose Cut, Crossfade, Slide, Glitch, Flash, Pixel Burn or Laser Wipe. Glitch offers Classic, Block scramble, Horizontal tearing and RGB split. Laser Wipe offers an editable color and eight directions. Backdrops can follow the same transition.
+- **Timing.** Choose 10, 15, 25, 30, 50 or 60 FPS, or enter a custom rate. Set strip speed by loops of the first GIF, seconds per full revolution, or a speed slider with manual input. Export a perfect loop, a selected number of revolutions or a fixed duration. See the duration before exporting, get nearby speed and layout suggestions, and optionally clone the final frame. Long perfect loops prompt for confirmation.
+- **Audio.** Add an external audio track, repeat it or pad it to the video length, use the whole audio track, or align audio and video into a shared perfect loop.
+- **Video filters.** Stack and reorder CRT, VHS, Handheld LCD, Amber Terminal, Arcade RGB, Synthwave, Comic Print, Grayscale, Sepia, Pixelate, 90s Home Video, Oscilloscope, Lens Refraction, Bloom, Glitch, Laboratory Oscilloscope, Laser Show, LED Wall, and Brightness and Contrast. Filters have independent controls. CRT includes curvature, scanlines, vignette, animated imperfections, borderless fill with curvature, and an optional transparent WebM border.
+- **Export and GPU.** Export 720p or 1080p, with custom resolutions in Custom Video Input and dedicated vertical presets. Choose lossless, constant quality or target bitrate. Supported filters and media blending can use OpenCL automatically. Compatible exports can use NVIDIA NVENC, Intel Quick Sync or AMD AMF. Software handles unsupported devices, codecs and export modes. The export shows progress and estimated time remaining.
+- **Social video.** Vertical presets for Instagram, Facebook, YouTube Shorts, TikTok, X and Bluesky. Where available, choose the posting route and standard or Premium limits. The tool checks the configured duration and any known file-size limit and asks before cutting a reel.
+- **Profiles.** Save and load named, template-specific profiles in `env.yaml`, including layout, effects, production settings and media paths.
+
+## Version history
+
+Git commits record the project's changes. Releases and version tags mark published builds.
