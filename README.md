@@ -13,6 +13,22 @@ The app uses Windows PowerShell, Windows Forms and FFmpeg. It needs no installer
 
 To update, replace the batch in the same folder. The app migrates `env.yaml`, keeping existing settings and Reel profiles while adding missing defaults. If YAML validation fails, startup offers a backed-up reset, temporary defaults, or cancellation. Edit the English settings file to change defaults between sessions.
 
+## Screenshots
+
+Launcher Window
+
+<img width="692" height="407" alt="image" src="https://github.com/user-attachments/assets/1e652542-c0ff-4af2-b1d4-cd22eefa0b15" />
+
+Grid Window
+
+<img width="1523" height="972" alt="image" src="https://github.com/user-attachments/assets/cf81040b-415b-441e-861e-19fe23cd90e0" />
+
+Demo Reel Window
+
+<img width="1232" height="822" alt="image" src="https://github.com/user-attachments/assets/6eac7d45-16da-44c1-a2cf-5d982927e7af" />
+
+
+
 ## Feature list
 
 ### Launcher and shared controls
