@@ -66,6 +66,10 @@ Open **Create Demo Reel Video** from the Grid window. Select a template, adjust 
 - **Social video.** Vertical presets for Instagram, Facebook, YouTube Shorts, TikTok, X and Bluesky. Where available, choose the posting route and standard or Premium limits. The tool checks the configured duration and any known file-size limit and asks before cutting a reel.
 - **Profiles.** Save and load named, template-specific profiles in `env.yaml`, including layout, effects, production settings and media paths.
 
+## Disclaimer
+
+This project was created by using Codex.
+
 ## Version history
 
 Git commits record the project's changes. Releases and version tags mark published builds.
