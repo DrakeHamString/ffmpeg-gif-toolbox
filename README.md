@@ -13,6 +13,22 @@ The app uses Windows PowerShell, Windows Forms and FFmpeg. It needs no installer
 
 To update, replace the batch in the same folder. The app migrates `env.yaml`, keeping existing settings and Reel profiles while adding missing defaults. If YAML validation fails, startup offers a backed-up reset, temporary defaults, or cancellation. Edit the English settings file to change defaults between sessions.
 
+## Screenshots
+
+Launcher Window
+
+<img width="692" height="407" alt="image" src="https://github.com/user-attachments/assets/1e652542-c0ff-4af2-b1d4-cd22eefa0b15" />
+
+Grid Window
+
+<img width="1523" height="972" alt="image" src="https://github.com/user-attachments/assets/cf81040b-415b-441e-861e-19fe23cd90e0" />
+
+Demo Reel Window
+
+<img width="1232" height="822" alt="image" src="https://github.com/user-attachments/assets/6eac7d45-16da-44c1-a2cf-5d982927e7af" />
+
+
+
 ## Feature list
 
 ### Launcher and shared controls
@@ -54,6 +70,13 @@ Open a folder of GIF, PNG, JPG or JPEG files. The tool sorts by filename, places
 - **Animated preview.** Dock or detach the preview, switch among grids, and compare rendered output with the source. Toggle the background swatch, overall dimensions and tile measurements. Hold the export-view button for a guide-free preview. See frames, FPS, loop time, total duration and file size or an estimate.
 - **FFmpeg command.** Open a live, copyable Windows Command Prompt command for the current grid. Input groups are color-coded, and edits briefly highlight changes.
 
+### Splitting and ordering grid inputs
+
+- Open **Manage input images**, select GIF, PNG or JPEG files and click **Split selected GIF(s)**. The animated preview shows the first selected input. Use the controls above the preview for vertical cuts and the controls on the left for horizontal cuts. Two vertical cuts and one horizontal cut create six tiles in a 3×2 group.
+- Split pieces keep the original timing and stay together wherever the grid has room. Oversized groups wrap. **Reset cuts** restores the unsplit image after applying.
+- Use the arrows on a tile’s left and right edges to move it. For split groups, the left arrow appears on the first piece and the right arrow on the last piece. Either arrow moves the whole group. The checkboxes keep their state.
+- Click **Apply** to commit splits and ordering for the current tool session. Source files remain unchanged.
+
 ### Demo Reels
 
 Open **Create Demo Reel Video** from the Grid window. Select a template, adjust the reel in the live preview, and export to MP4 or WebM.
@@ -73,6 +96,10 @@ Open **Create Demo Reel Video** from the Grid window. Select a template, adjust 
 - **Export and GPU.** Export 720p or 1080p, with custom resolutions in Custom Video Input and dedicated vertical presets. Choose lossless, constant quality or target bitrate. Supported filters and media blending can use OpenCL automatically. Compatible exports can use NVIDIA NVENC, Intel Quick Sync or AMD AMF. Software handles unsupported devices, codecs and export modes. The export shows progress and estimated time remaining.
 - **Social video.** Vertical presets for Instagram, Facebook, YouTube Shorts, TikTok, X and Bluesky. Where available, choose the posting route and standard or Premium limits. The tool checks the configured duration and any known file-size limit and asks before cutting a reel.
 - **Profiles.** Save named profiles in `env.yaml` or choose a saved name to replace. Load a profile from the current template or browse all templates in the same dialog. Loading switches to the profile’s template and restores a missing custom template from the profile. Template and profile changes offer to save edits before continuing.
+
+## Disclaimer
+
+This project was created by using Codex.
 
 ## Version history
 
