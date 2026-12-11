@@ -1,5 +1,5 @@
 @echo off
-rem v1.3 release
+rem v1.12 release
 setlocal DisableDelayedExpansion
 set "ANIM_GUI_SCRIPT=%~f0"
 set "ANIM_GUI_DROP=%~1"
@@ -13,7 +13,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
 
-$appVersion = '1.3'
+$appVersion = '1.12'
 $appTitle = "Animation Tools v$appVersion"
 $scriptDir = [IO.Path]::GetDirectoryName($env:ANIM_GUI_SCRIPT)
 $ffmpeg = Join-Path $scriptDir 'ffmpeg.exe'
@@ -2488,8 +2488,6 @@ function Show-GridGifSelection($panel, $owner) {
     $rebuildTiles = {
         param($included,$affected)
         $focused = $state.Names[$state.FocusedIndex]
-        foreach ($item in $state.Cache.Values) { & $releaseImage $item }
-        $state.Cache.Clear()
         foreach ($row in $controlsByIndex.Values) { & $disposeTile $row }
         $controlsByIndex.Clear()
         $state.Names = @(& $expandNames $state.Order $splits)
@@ -2640,11 +2638,12 @@ function Show-GridGifSelection($panel, $owner) {
             $graphics.DrawRectangle($border, $rect)
             $flag = if ($state.Checked[$index]) { [Windows.Forms.ButtonState]::Checked } else { [Windows.Forms.ButtonState]::Normal }
             [Windows.Forms.ControlPaint]::DrawCheckBox($graphics, [Drawing.Rectangle]::new(($left + 6), ($top + 6), 15, 15), $flag)
-            if (-not $state.Cache.ContainsKey($index)) {
-                try { $state.Cache[$index] = & $loadImage (& $inputPath $folder $state.Names[$index]) }
-                catch { $state.Cache[$index] = $null }
+            $name = $state.Names[$index]
+            if (-not $state.Cache.ContainsKey($name)) {
+                try { $state.Cache[$name] = & $loadImage (& $inputPath $folder $name) }
+                catch { $state.Cache[$name] = $null }
             }
-            $item = $state.Cache[$index]
+            $item = $state.Cache[$name]
             if ($item) {
                 try {
                     $frame = & $frameAtTime $item $clock.ElapsedMilliseconds
@@ -2665,10 +2664,10 @@ function Show-GridGifSelection($panel, $owner) {
                     $graphics.DrawImage($item.Image,$imageRect,[Drawing.RectangleF]$crop,[Drawing.GraphicsUnit]::Pixel)
                 } catch {
                     & $releaseImage $item
-                    $state.Cache[$index] = $null
+                    $state.Cache[$name] = $null
                 }
             }
-            if (-not $state.Cache[$index]) {
+            if (-not $state.Cache[$name]) {
                 $graphics.DrawString('Unavailable', $sender.Font, [Drawing.SystemBrushes]::GrayText, [single]($left + 8), [single]($top + 38))
             }
             $textBounds = [Drawing.Rectangle]::new(($left + 5), ($top + 79), ($width - 10), 20)
@@ -2680,13 +2679,15 @@ function Show-GridGifSelection($panel, $owner) {
     $animation.Interval = 50
     $animation.Add_Tick({
         $first = $fileScroll.Value * $state.Columns
-        $last = $first + [int][Math]::Ceiling($files.ClientSize.Height / $tileHeight) * $state.Columns
+        $last = [Math]::Min($state.Names.Count, $first + [int][Math]::Ceiling($files.ClientSize.Height / $tileHeight) * $state.Columns)
+        $visible = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        for ($i=$first; $i -lt $last; $i++) { [void]$visible.Add($state.Names[$i]) }
         $repaint = $false
-        foreach ($index in @($state.Cache.Keys)) {
-            $item = $state.Cache[$index]
-            if ($index -lt $first -or $index -ge $last) {
+        foreach ($name in @($state.Cache.Keys)) {
+            $item = $state.Cache[$name]
+            if (!$visible.Contains($name)) {
                 & $releaseImage $item
-                $state.Cache.Remove($index)
+                $state.Cache.Remove($name)
             } elseif ($item -and $item.Frames -gt 1 -and $item.Frame -ne (& $frameAtTime $item $clock.ElapsedMilliseconds)) {
                 $repaint = $true
             }
@@ -4036,6 +4037,7 @@ namespace AnimationTools
         public float Height { get; set; }
         public float Angle { get; set; }
         public float FrameOffset { get; set; }
+        public bool FrameBehind { get; set; }
         public ReelStrip Copy() { return (ReelStrip)MemberwiseClone(); }
     }
 
@@ -4046,14 +4048,53 @@ namespace AnimationTools
         public float MainX { get; set; }
         public float MainY { get; set; }
         public float MainHeight { get; set; }
+        public float UpperMainHeight { get; set; }
+        public float MainAngle { get; set; }
+        public float UpperMainAngle { get; set; }
         public bool LinkStrips { get; set; }
         public bool LinkFrames { get; set; }
+        public bool SeparateMains { get; set; }
+        public float? UpperMainX { get; set; }
+        public float? UpperMainY { get; set; }
+        public string[] LayerOrder { get; set; }
+        public float MainPositionX(bool upper) { return !upper ? MainX : SeparateMains && UpperMainX.HasValue ? UpperMainX.Value : 100-MainX; }
+        public float MainPositionY(bool upper) { return !upper ? MainY : SeparateMains && UpperMainY.HasValue ? UpperMainY.Value : 100-MainY; }
+
+        public string[] OrderedLayers(string template)
+        {
+            var layers = new List<string> { "Image backdrop" };
+            if (template == "Double filmstrip")
+            {
+                layers.Add("Upper Main"); layers.Add("Lower Main");
+                AddStripLayers(layers,"Upper Strip","Upper Frame",Upper);
+                AddStripLayers(layers,"Lower Strip","Lower Frame",Lower);
+            }
+            else if (template == "Diagonal wall")
+            {
+                AddStripLayers(layers,"Wall","Frame",Lower);
+                layers.Add("Corner vignette"); layers.Add("Main");
+            }
+            else
+            {
+                layers.Add("Main");
+                AddStripLayers(layers,"Strip","Frame",Lower);
+            }
+            if (LayerOrder == null) return layers.ToArray();
+            return LayerOrder.Where(layers.Contains).Concat(layers).Distinct().ToArray();
+        }
+
+        private static void AddStripLayers(List<string> layers, string strip, string frame, ReelStrip geometry)
+        {
+            if (geometry.FrameBehind) { layers.Add(frame); layers.Add(strip); }
+            else { layers.Add(strip); layers.Add(frame); }
+        }
 
         public ReelLayout Copy()
         {
             var copy = (ReelLayout)MemberwiseClone();
             copy.Lower = Lower == null ? null : Lower.Copy();
             copy.Upper = Upper == null ? null : Upper.Copy();
+            copy.LayerOrder = LayerOrder == null ? null : (string[])LayerOrder.Clone();
             return copy;
         }
 
@@ -4088,9 +4129,202 @@ namespace AnimationTools
         }
     }
 
+    internal sealed class ReelPreviewSwitch : CheckBox
+    {
+        public ReelPreviewSwitch()
+        {
+            AutoSize = false; Size = new Size(45, 24);
+            FlatStyle = FlatStyle.Flat;
+            AccessibleName = "Show Result";
+            Cursor = Cursors.Hand;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            CheckedChanged += (sender, e) => Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.Clear(Parent == null ? SystemColors.Control : Parent.BackColor);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            int y = (Height - 18) / 2;
+            using (var shape = new GraphicsPath())
+            {
+                shape.AddArc(2, y, 18, 18, 90, 180);
+                shape.AddArc(Width-20, y, 18, 18, 270, 180);
+                shape.CloseFigure();
+                using (var fill = new SolidBrush(Checked ? SystemColors.Highlight : SystemColors.ControlDarkDark))
+                    e.Graphics.FillPath(fill, shape);
+            }
+            e.Graphics.FillEllipse(Brushes.White, Checked ? Width-18 : 4, y+2, 14, 14);
+            if (Focused) ControlPaint.DrawFocusRectangle(e.Graphics, ClientRectangle);
+        }
+    }
+
+    public sealed class ReelTextRun
+    {
+        public int Length { get; set; }
+        public string Font { get; set; }
+        public float Size { get; set; }
+        public FontStyle Style { get; set; }
+        public int Color { get; set; }
+
+        internal bool SameStyle(ReelTextRun other)
+        {
+            return Font == other.Font && Size == other.Size && Style == other.Style && Color == other.Color;
+        }
+    }
+
+    public sealed class ReelElement
+    {
+        [System.ComponentModel.ReadOnly(true)]
+        public string Kind { get; set; }
+        [System.ComponentModel.Browsable(false)]
+        public string ImageName { get; set; }
+        [System.ComponentModel.DisplayName("Center X (%)")]
+        public float X { get; set; }
+        [System.ComponentModel.DisplayName("Center Y (%)")]
+        public float Y { get; set; }
+        [System.ComponentModel.DisplayName("Width (%)")]
+        public float Width { get; set; }
+        [System.ComponentModel.DisplayName("Height (%)")]
+        public float Height { get; set; }
+        [System.ComponentModel.DisplayName("Rotation (degrees)")]
+        public float Rotation { get; set; }
+        [System.ComponentModel.DisplayName("Tilt (degrees)")]
+        public float Tilt { get; set; }
+        // Retained for layouts saved before corner distortion was added.
+        public float Perspective { get; set; }
+        public float[] Corners { get; set; }
+        public string Id { get; set; }
+        [System.ComponentModel.DisplayName("Grid columns")]
+        public int Columns { get; set; }
+        public bool LockGridProportions { get; set; }
+        public bool PaginateGrid { get; set; }
+        internal bool LimitsGridInputs { get { return Kind == "Jumping grid" && !PaginateGrid; } }
+        internal int GridCapacity { get { return Math.Max(1, Math.Min(64, Columns)) * Math.Max(1, Math.Min(64, Rows)); } }
+        internal bool HasLockedGridShape { get { return Kind == "Jumping grid" && LockGridProportions; } }
+        internal float GridRatio { get { return Math.Max(1, Math.Min(64, Columns)) / (float)Math.Max(1, Math.Min(64, Rows)); } }
+        [System.ComponentModel.DisplayName("Frame behind images")]
+        public bool FrameBehind { get; set; }
+        [System.ComponentModel.DisplayName("Reverse strip direction")]
+        public bool Reverse { get; set; }
+        public bool ReverseOrder { get; set; }
+        public int Rows { get; set; }
+        public float Speed { get; set; }
+        public float Opacity { get; set; }
+        public string Group { get; set; }
+        public string Caption { get; set; }
+        public ReelTextRun[] TextRuns { get; set; }
+        public int OutlineColor { get; set; }
+        public float OutlineWidth { get; set; }
+        public string FontName { get; set; }
+        public float FontSize { get; set; }
+        public bool Bold { get; set; }
+        public bool Italic { get; set; }
+        public bool Underline { get; set; }
+        public bool Strikeout { get; set; }
+        public string TextAlignment { get; set; }
+        public int Color { get; set; }
+        public ReelTransition MainTransition { get; set; }
+
+        public ReelElement()
+        {
+            Kind = "Moving strip";
+            X = Y = 50;
+            Width = 75;
+            Height = 35;
+            Columns = 4; Rows = 2;
+            LockGridProportions = PaginateGrid = true;
+            Speed = Opacity = 100;
+            Caption = "Caption";
+            OutlineColor = System.Drawing.Color.Black.ToArgb();
+            FontName = "Segoe UI"; FontSize = 55; Bold = true; TextAlignment = "Center";
+            Color = System.Drawing.Color.White.ToArgb();
+        }
+
+        public ReelElement Copy()
+        {
+            var copy = (ReelElement)MemberwiseClone();
+            copy.Opacity = Math.Max(0, Math.Min(100, Opacity));
+            if (MainTransition != null) copy.MainTransition = MainTransition.Copy();
+            if (Corners != null) copy.Corners = (float[])Corners.Clone();
+            if (TextRuns != null) copy.TextRuns = TextRuns.Select(run => new ReelTextRun
+                { Length = run.Length, Font = run.Font, Size = run.Size, Style = run.Style, Color = run.Color }).ToArray();
+            return copy;
+        }
+
+        internal ReelTextRun BaseTextStyle()
+        {
+            FontStyle style = FontStyle.Regular;
+            if (Bold) style |= FontStyle.Bold;
+            if (Italic) style |= FontStyle.Italic;
+            if (Underline) style |= FontStyle.Underline;
+            if (Strikeout) style |= FontStyle.Strikeout;
+            return new ReelTextRun { Font = FontName, Size = FontSize, Style = style, Color = Color };
+        }
+
+        internal void SetBaseTextStyle(ReelTextRun style)
+        {
+            FontName = style.Font; FontSize = style.Size; Color = style.Color;
+            Bold = (style.Style & FontStyle.Bold) != 0; Italic = (style.Style & FontStyle.Italic) != 0;
+            Underline = (style.Style & FontStyle.Underline) != 0; Strikeout = (style.Style & FontStyle.Strikeout) != 0;
+        }
+
+        public static bool HasMain(string kind)
+        {
+            return kind == "Moving strip with main" || kind == "Moving strip with jumping frame" ||
+                kind == "Jumping strip" || kind == "Jumping grid" || kind == "Jumping list";
+        }
+
+        public static IEnumerable<ReelElement> SplitPair(ReelElement strip, string group)
+        {
+            var main = strip.Copy();
+            main.Kind = "Main";
+            main.Group = strip.Group = group;
+            main.Id = group + "-main";
+            if (String.IsNullOrEmpty(strip.Id)) strip.Id = group + "-strip";
+            float offset = strip.Height * .19f;
+            main.Y -= offset;
+            main.Height *= .62f;
+            strip.Y += strip.Height * .31f;
+            strip.Height *= .38f;
+            if (strip.Kind == "Moving strip with main") strip.Kind = "Moving strip";
+            yield return strip;
+            yield return main;
+        }
+
+        public static ReelElement[] CopyScene(ReelElement[] scene)
+        {
+            if (scene == null) return null;
+            var copy = new List<ReelElement>();
+            for (int i = 0; i < scene.Length; i++)
+            {
+                if (scene[i] == null) continue;
+                var layer = scene[i].Copy();
+                if (String.IsNullOrEmpty(layer.Id)) layer.Id = "layer-" + i;
+                if (String.IsNullOrEmpty(layer.Group) && HasMain(layer.Kind))
+                    copy.AddRange(SplitPair(layer, "legacy-" + i));
+                else copy.Add(layer);
+            }
+            return copy.ToArray();
+        }
+        public override string ToString() { return Kind == "Image" && !String.IsNullOrEmpty(ImageName) ? Kind + ": " + ImageName : Kind; }
+    }
+
+    public sealed class ReelTransition
+    {
+        public string Effect { get; set; }
+        public int Length { get; set; }
+        public string Glitch { get; set; }
+        public float Angle { get; set; }
+        public int Color { get; set; }
+
+        public ReelTransition Copy() { return (ReelTransition)MemberwiseClone(); }
+    }
+
     public sealed class ReelProduction
     {
         public string Template { get; set; }
+        public string GlowTarget { get; set; }
         public string Codec { get; set; }
         public string Compression { get; set; }
         public int Crf { get; set; }
@@ -4100,13 +4334,17 @@ namespace AnimationTools
         public string Transition { get; set; }
         public int TransitionMs { get; set; }
         public bool Backdrop { get; set; }
+        public string BackdropSource { get; set; }
         public bool RandomBackdropPosition { get; set; }
         public bool RandomBackdropSize { get; set; }
         public int BackdropVariation { get; set; }
         public bool BackdropTransition { get; set; }
         public string GlitchTransition { get; set; }
-        public int LaserAngle { get; set; }
+        public float LaserAngle { get; set; }
+        public ReelTransition LowerMainTransition { get; set; }
+        public ReelTransition UpperMainTransition { get; set; }
         public int LaserColor { get; set; }
+        public string VignetteCorner { get; set; }
         public int VignetteReach { get; set; }
         public int VignetteColor { get; set; }
         public int WallOpacity { get; set; }
@@ -4114,6 +4352,9 @@ namespace AnimationTools
         public string HardwareEncoder { get; set; }
         public bool GpuRendering { get; set; }
         public ReelLayout Layout { get; set; }
+        public ReelElement[] Scene { get; set; }
+        public string RevolutionLayer { get; set; }
+        public string PerfectLoopLayer { get; set; }
         public int BackdropX { get; set; }
         public int BackdropY { get; set; }
         public int BackdropScale { get; set; }
@@ -4151,10 +4392,30 @@ namespace AnimationTools
             CustomWidth = 1920; CustomHeight = 1080; Resize = "Fill (crop)";
         }
 
+        internal IEnumerable<ReelElement> ImageLayers()
+        {
+            return (Scene ?? new ReelElement[0]).Reverse().Where(ReelPlan.SupportsGlow);
+        }
+
+        public ReelTransition DefaultTransition()
+        {
+            return new ReelTransition { Effect = Transition, Length = TransitionMs, Glitch = GlitchTransition, Angle = LaserAngle, Color = LaserColor };
+        }
+
+        public void SetDefaultTransition(ReelTransition value)
+        {
+            Transition = value.Effect; TransitionMs = value.Length; GlitchTransition = value.Glitch;
+            LaserAngle = value.Angle; LaserColor = value.Color;
+        }
+
         public ReelProduction Copy()
         {
             var copy = (ReelProduction)MemberwiseClone();
+            copy.BackdropOpacity = Math.Max(0, Math.Min(100, BackdropOpacity));
             if (Layout != null) copy.Layout = Layout.Copy();
+            if (LowerMainTransition != null) copy.LowerMainTransition = LowerMainTransition.Copy();
+            if (UpperMainTransition != null) copy.UpperMainTransition = UpperMainTransition.Copy();
+            copy.Scene = ReelElement.CopyScene(Scene);
             return copy;
         }
     }
@@ -4173,6 +4434,7 @@ namespace AnimationTools
         public double SpeedValue;
         public string SpeedMode, GlowStyle;
         public ReelFilterSpec[] Filters = new ReelFilterSpec[0];
+        internal Dictionary<string, Image> EditorImages;
         public bool HasAlpha
         {
             get { return Format == "WebM" && (BackgroundMode == "Transparent" || Filters.Any(filter => filter.CutsBorder)); }
@@ -4405,11 +4667,16 @@ namespace AnimationTools
         private readonly double stripLength;
         private readonly ReelAsset background, overlay;
         private readonly ReelLayout layout;
-        private Bitmap glowBitmap;
-        private int glowItem = -1, glowFrame = -2, glowMargin;
+        private readonly ReelElement[] scene;
+        private readonly ReelElement backdropSource;
+        private readonly string[] builtInLayers;
+        private readonly Dictionary<string, ReelElement> linkedStrips = new Dictionary<string, ReelElement>();
+        private readonly Dictionary<Tuple<int, int, int>, Tuple<int, Bitmap, int>> glowStamps =
+            new Dictionary<Tuple<int, int, int>, Tuple<int, Bitmap, int>>();
+        private Bitmap placeholderGlowSource;
         public readonly int Opening, FrameOpening;
         public readonly long StripFrames, MinimumStripFrames;
-        public readonly BigInteger BasePeriod, AnimationPeriod, PerfectFrames, ContentFrames, FrameCount, PictureFrames;
+        public readonly BigInteger BasePeriod, AnimationPeriod, PerfectFrames, ContentFrames, FrameCount, PictureFrames, RevolutionFrames;
         public readonly long[] VisualPeriods;
         public int ItemCount { get { return widths.Length; } }
         internal bool GpuRendering { get { return settings.Production.GpuRendering; } }
@@ -4421,6 +4688,18 @@ namespace AnimationTools
         {
             settings = options;
             layout = ReelLayout.For(options);
+            builtInLayers = layout.OrderedLayers(options.Production.Template);
+            scene = ReelElement.CopyScene(options.Production.Scene) ?? new ReelElement[0];
+            if (IsCustomTemplate(options.Production.Template) && options.Production.Backdrop)
+            {
+                var candidates = scene.Reverse().Where(SupportsGlow);
+                string target = options.Production.BackdropSource;
+                backdropSource = String.IsNullOrEmpty(target)
+                    ? candidates.FirstOrDefault(layer => layer.Kind == "Main" || layer.Kind == "Image carousel") ?? candidates.FirstOrDefault()
+                    : candidates.FirstOrDefault(layer => layer.Id == target);
+            }
+            foreach (var layer in scene)
+                if (layer.Kind != "Main" && !String.IsNullOrEmpty(layer.Group)) linkedStrips[layer.Group] = layer;
             inputs = IsClipTemplate(options.Production.Template) && !placeholders ?
                 options.Production.Media.Select(path => new ReelInput(path, null, 0, 1, null)).ToArray() : input;
             try
@@ -4434,8 +4713,11 @@ namespace AnimationTools
                     }
                     if (options.BackgroundMode == "Image" || options.BackgroundMode == "Video / Animation")
                         background = decodedBackground == null ? OpenDecoration(options.BackgroundPath, options.Fps) : new ReelAsset(decodedBackground);
-                    if (!IsClipTemplate(options.Production.Template) && options.ShowFrame && !String.IsNullOrEmpty(options.OverlayPath))
-                        overlay = OpenDecoration(options.OverlayPath, options.Fps);
+                }
+                if (options.ShowFrame && HasSelectionFrames(options.Production) && !String.IsNullOrEmpty(options.OverlayPath))
+                {
+                    try { overlay = OpenDecoration(options.OverlayPath, options.Fps); }
+                    catch { if (!placeholders) throw; }
                 }
 
                 int count = placeholders ? 5 : items.Count;
@@ -4476,19 +4758,29 @@ namespace AnimationTools
                     seconds = options.SpeedValue * (firstGif < 0 ? 1 : items[firstGif].CycleSeconds) * stripLength / firstSpan;
                 if (options.SpeedMode == "Seconds per revolution") seconds = options.SpeedValue;
                 if (options.SpeedMode == "Slow to fast") seconds = count * 8 * Math.Pow(1.0 / 64, options.SpeedSlider / 100.0);
+                if (IsCustomTemplate(options.Production.Template)) seconds = count;
                 StripFrames = Math.Max(1, (long)Math.Round(seconds * options.Fps, MidpointRounding.AwayFromZero));
+                var visibleInputs = UsedInputIndices().Select(index => items[index]).ToArray();
                 BigInteger inputPeriod = 1;
-                foreach (var item in items) inputPeriod = Lcm(inputPeriod, item.Period);
+                foreach (var item in visibleInputs) inputPeriod = Lcm(inputPeriod, item.Period);
                 long jointAudio = options.AudioFrames > 0 && options.Production.AudioTiming == "Perfect audio and video loop" ?
                     options.AudioFrames : 1;
-                BasePeriod = Lcm(Lcm(StripFrames, inputPeriod), jointAudio);
+                BigInteger stripPeriod = StripFrames;
+                if (IsCustomTemplate(options.Production.Template))
+                    stripPeriod = scene.Where(HasLayerTiming).Select(element => (BigInteger)LayerPeriod(element))
+                        .Aggregate(BigInteger.One, Lcm);
+                BasePeriod = Lcm(Lcm(stripPeriod, inputPeriod), jointAudio);
                 AnimationPeriod = Lcm(Lcm(Lcm(inputPeriod, BackgroundPeriod), OverlayPeriod), jointAudio);
-                VisualPeriods = items.Select(item => item.Period).Concat(new[] { BackgroundPeriod, OverlayPeriod, jointAudio })
+                VisualPeriods = visibleInputs.Select(item => item.Period).Concat(new[] { BackgroundPeriod, OverlayPeriod, jointAudio })
                     .Where(period => period > 1).Distinct().ToArray();
                 if (clipEnds != null) StripFrames = clipEnds[clipEnds.Length - 1];
-                PerfectFrames = clipEnds == null ? Lcm(StripFrames, AnimationPeriod) : Lcm(StripFrames, BackgroundPeriod);
+                var revolution = scene.FirstOrDefault(layer => HasLayerTiming(layer) && layer.Id == options.Production.RevolutionLayer);
+                var loopLayer = scene.FirstOrDefault(layer => HasLayerTiming(layer) && layer.Id == options.Production.PerfectLoopLayer);
+                PerfectFrames = loopLayer != null ? LayerPeriod(loopLayer) :
+                    clipEnds == null ? Lcm(stripPeriod, AnimationPeriod) : Lcm(StripFrames, BackgroundPeriod);
+                RevolutionFrames = revolution != null ? LayerPeriod(revolution) : clipEnds == null ? stripPeriod : StripFrames;
                 PictureFrames = options.Duration == "Perfect loop" ? PerfectFrames :
-                    options.Duration == "Full revolutions" ? (BigInteger)StripFrames * options.Loops : (BigInteger)options.Seconds * options.Fps;
+                    options.Duration == "Full revolutions" ? RevolutionFrames * options.Loops : (BigInteger)options.Seconds * options.Fps;
                 ContentFrames = PictureFrames;
                 if (options.AudioFrames > 0)
                 {
@@ -4499,6 +4791,18 @@ namespace AnimationTools
                 if (options.ExportLimit > 0) FrameCount = BigInteger.Min(FrameCount, options.ExportLimit);
             }
             catch { Dispose(); throw; }
+        }
+
+        public const string SandboxTemplate = "Create your own";
+        public const string CustomPrefix = "Custom: ";
+        public static bool IsCustomTemplate(string template)
+        {
+            return template == SandboxTemplate || (template ?? "").StartsWith(CustomPrefix, StringComparison.OrdinalIgnoreCase);
+        }
+        public static string TemplateTitle(string template)
+        {
+            return (template ?? "").StartsWith(CustomPrefix, StringComparison.OrdinalIgnoreCase)
+                ? template.Substring(CustomPrefix.Length) : template;
         }
 
         public static bool IsClipTemplate(string template) { return template == "Custom Video Input" || template == "Grid"; }
@@ -4568,20 +4872,55 @@ namespace AnimationTools
 
             double position = Position(frame);
             int active = ActiveAt(position);
-            DrawBackdrop(graphics, position, active, frame);
-            if (config.Template == "Double filmstrip")
+            if (IsCustomTemplate(config.Template))
             {
-                double upperPosition = Wrap(centers[centers.Length / 2] + position);
-                DrawMain(graphics, MainArea(true), ActiveAt(upperPosition), upperPosition, frame);
-                DrawMain(graphics, MainArea(false), active, position, frame);
-                DrawAngledStrip(graphics, layout.Upper, upperPosition, frame, true);
-                DrawAngledStrip(graphics, layout.Lower, position, frame, false);
+                if (config.Backdrop && config.BackdropOpacity > 0) DrawCustomBackdrop(graphics, frame);
+                foreach (var element in scene) DrawElement(graphics, element, frame);
+                return;
             }
-            else if (config.Template == "Diagonal wall")
+            bool dual = config.Template == "Double filmstrip";
+            double upperPosition = dual ? Wrap(centers[centers.Length / 2] + position) : position;
+            foreach (string layer in builtInLayers)
             {
-                var state = graphics.Save();
-                graphics.TranslateTransform(settings.Width * layout.Lower.X / 100f, settings.Height * layout.Lower.Y / 100f);
-                graphics.RotateTransform(layout.Lower.Angle);
+                switch (layer)
+                {
+                    case "Image backdrop":
+                        if (config.Backdrop && config.BackdropOpacity > 0)
+                        {
+                            bool upper = dual && config.BackdropSource == "upper-main";
+                            double phase = upper ? upperPosition : position;
+                            var selection = BuiltInSelection(upper, ActiveAt(phase), phase, frame, upper && phase < position);
+                            DrawBackdrop(graphics, selection, frame);
+                        }
+                        break;
+                    case "Upper Main": DrawBuiltInMain(graphics, true, ActiveAt(upperPosition), upperPosition, frame); break;
+                    case "Main":
+                    case "Lower Main": DrawBuiltInMain(graphics, false, active, position, frame); break;
+                    case "Upper Strip": DrawAngledStrip(graphics, layout.Upper, upperPosition, frame, true, false); break;
+                    case "Upper Frame": DrawAngledStrip(graphics, layout.Upper, upperPosition, frame, true, true); break;
+                    case "Strip":
+                    case "Lower Strip": DrawAngledStrip(graphics, layout.Lower, position, frame, false, false); break;
+                    case "Lower Frame": DrawAngledStrip(graphics, layout.Lower, position, frame, false, true); break;
+                    case "Wall": DrawWall(graphics, position, frame, false); break;
+                    case "Frame":
+                        if (config.Template == "Diagonal wall") DrawWall(graphics, position, frame, true);
+                        else DrawAngledStrip(graphics, layout.Lower, position, frame, false, true);
+                        break;
+                    case "Corner vignette": DrawCornerVignette(graphics); break;
+                }
+            }
+        }
+
+        private void DrawWall(Graphics graphics, double position, long frame, bool frameOnly)
+        {
+            if (frameOnly && !settings.ShowFrame) return;
+            var config = settings.Production;
+            var state = graphics.Save();
+            graphics.TranslateTransform(settings.Width * layout.Lower.X / 100f, settings.Height * layout.Lower.Y / 100f);
+            graphics.RotateTransform(layout.Lower.Angle);
+            if (frameOnly) DrawFrame(graphics, frame, 0, 0);
+            else
+            {
                 float span = VisibleSpan(layout.Lower);
                 float pitch = Math.Max(1, Opening + settings.Gap);
                 int rows = (int)Math.Ceiling(span / (2 * pitch)) + 1;
@@ -4590,24 +4929,613 @@ namespace AnimationTools
                 if (opacity > 0)
                     for (int row = -rows; row <= rows; row++)
                         DrawStrip(graphics, 0, row * pitch, Wrap(position + row * stagger), frame, span, (row & 1) != 0, opacity);
-                if (settings.ShowFrame) DrawFrame(graphics, frame, 0, 0);
-                graphics.Restore(state);
+            }
+            graphics.Restore(state);
+        }
 
-                DrawCornerVignette(graphics);
-                DrawMain(graphics, MainArea(false), active, position, frame);
-            }
-            else
+        internal sealed class LayerLoopSuggestion
+        {
+            public BigInteger Frames;
+            public Dictionary<string,float> Speeds;
+            public double Change;
+            public string Description;
+            public override string ToString() { return Description; }
+        }
+
+        internal LayerLoopSuggestion[] SuggestLayerLoops(int warningSeconds)
+        {
+            long limit = Math.Min(1200000, (long)warningSeconds*settings.Fps) - settings.CloneFrames;
+            if (limit <= 0 || AnimationPeriod > limit) return new LayerLoopSuggestion[0];
+            var moving = scene.Where(layer => HasLayerTiming(layer) && layer.Speed > 0 && Finite(layer.Speed)).ToArray();
+            if (moving.Length == 0) return new LayerLoopSuggestion[0];
+            long[] original = moving.Select(LayerPeriod).ToArray();
+            double[] speedRatios = moving.Select(layer => LayerBaseFrames(layer) * 100.0 / layer.Speed).ToArray();
+            long min = (long)Math.Ceiling(original.Max()*.85);
+            long step = (long)AnimationPeriod;
+            BigInteger current = original.Select(value => (BigInteger)value).Aggregate(AnimationPeriod,Lcm);
+            long upper = current > 1 ? (long)BigInteger.Min(limit,current-1) : limit;
+            var options = new List<LayerLoopSuggestion>();
+            for (long target = Math.Max(step,(min+step-1)/step*step); target <= upper; target+=step)
             {
-                DrawMain(graphics, MainArea(false), active, position, frame);
-                DrawAngledStrip(graphics, layout.Lower, position, frame, false);
+                var periods = new long[original.Length];
+                var deviations = Enumerable.Repeat(Double.PositiveInfinity,original.Length).ToArray();
+                for (long divisor=1; divisor<=target/divisor; divisor++)
+                {
+                    if (target % divisor != 0) continue;
+                    ScoreLayerPeriod(divisor,speedRatios,periods,deviations);
+                    if (divisor != target/divisor) ScoreLayerPeriod(target/divisor,speedRatios,periods,deviations);
+                }
+                if (deviations.Any(delta => delta > .15)) continue;
+                BigInteger exact = AnimationPeriod;
+                for (int i=0;i<periods.Length;i++) exact=Lcm(exact,periods[i]);
+                if (exact != target) continue;
+                double change = deviations.Average();
+                if (options.Count == 3 && options.All(option => option.Change <= change)) continue;
+                var speeds = new Dictionary<string,float>();
+                for (int i=0;i<periods.Length;i++) speeds[moving[i].Id]=(float)(LayerBaseFrames(moving[i])*100.0/periods[i]);
+                string details = String.Join(", ",moving.Select((layer,i) => layer.Kind + " " +
+                    speeds[layer.Id].ToString("0.#",CultureInfo.InvariantCulture) + "%"));
+                options.Add(new LayerLoopSuggestion { Frames=exact, Speeds=speeds, Change=change,
+                    Description=ReelMedia.TimeText(exact+settings.CloneFrames,settings.Fps) + "  |  " + details });
+                options = options.OrderBy(option => option.Change).ThenBy(option => option.Frames).Take(3).ToList();
             }
+            return options.ToArray();
+        }
+
+        private static void ScoreLayerPeriod(long candidate,double[] originals,long[] periods,double[] deviations)
+        {
+            for (int i=0;i<periods.Length;i++)
+            {
+                double difference = Math.Abs(originals[i]/(double)candidate-1);
+                if (difference < deviations[i]) { periods[i]=candidate; deviations[i]=difference; }
+            }
+        }
+
+        internal static bool HasLayerTiming(ReelElement layer)
+        {
+            return layer.Kind != "Main" && layer.Kind != "Image" && layer.Kind != "Color panel" && layer.Kind != "Caption" && layer.Kind != "Text";
+        }
+
+        private ReelElement LinkedTiming(ReelElement element)
+        {
+            ReelElement linked;
+            return element.Kind == "Main" && !String.IsNullOrEmpty(element.Group) && linkedStrips.TryGetValue(element.Group, out linked)
+                ? linked : element;
+        }
+
+        private IEnumerable<int> UsedInputIndices()
+        {
+            if (items.Count == 0) return Enumerable.Empty<int>();
+            if (!IsCustomTemplate(settings.Production.Template)) return Enumerable.Range(0, items.Count);
+            var active = scene.Where(layer => (layer.Opacity > 0 || layer == backdropSource) && SupportsGlow(layer));
+            return active.SelectMany(layer => layer.Kind == "Image"
+                ? new[] { SourceImageIndex(layer) }.Where(index => index >= 0)
+                : Enumerable.Range(0, LayerItemCount(LinkedTiming(layer)))).Distinct();
+        }
+
+        private int LayerItemCount(ReelElement layer)
+        {
+            return layer.LimitsGridInputs ? Math.Min(layer.GridCapacity, centers.Length) : centers.Length;
+        }
+
+        private double LayerBaseFrames(ReelElement layer) { return StripFrames * ((double)LayerItemCount(layer) / centers.Length); }
+
+        private long LayerPeriod(ReelElement layer)
+        {
+            if (!(layer.Speed > 0) || !Finite(layer.Speed)) return 1;
+            return Math.Max(1L, (long)Math.Min(long.MaxValue / 2, Math.Round(LayerBaseFrames(layer) * 100.0 / layer.Speed)));
+        }
+
+        private double LayerPosition(ReelElement layer, long frame)
+        {
+            long period = LayerPeriod(layer);
+            int direction = layer.Reverse && (layer.Kind.StartsWith("Jumping ", StringComparison.Ordinal) || layer.Kind == "Image carousel") ? -1 : 1;
+            return direction * (frame % period) / (double)period * LayerItemCount(layer);
+        }
+
+        private int LayerImage(ReelElement layer, long slot)
+        {
+            int count = LayerItemCount(layer);
+            int index = (int)((slot % count + count) % count);
+            return layer.ReverseOrder ? count - 1 - index : index;
+        }
+
+        internal static bool HasSelectionFrames(ReelProduction production)
+        {
+            return !IsClipTemplate(production.Template) && (!IsCustomTemplate(production.Template) ||
+                (production.Scene ?? new ReelElement[0]).Any(layer => OwnsSelectionFrame(layer)));
+        }
+
+        private static bool OwnsSelectionFrame(ReelElement layer)
+        {
+            return MovingLayer(layer) || layer.Kind == "Jumping strip" || layer.Kind == "Jumping grid" || layer.Kind == "Jumping list";
+        }
+
+        internal static bool SupportsGlow(ReelElement layer)
+        {
+            return HasLayerTiming(layer) || layer.Kind == "Main" || layer.Kind == "Image";
+        }
+
+        private bool UseGlow(string target, bool isMain)
+        {
+            return settings.Glow && settings.GlowIntensity > 0 &&
+                (String.IsNullOrEmpty(settings.Production.GlowTarget) ? isMain : settings.Production.GlowTarget == target);
+        }
+
+        private static bool MovingLayer(ReelElement layer)
+        {
+            return layer.Kind == "Moving strip" || layer.Kind == "Moving strip with jumping frame";
+        }
+
+        internal static RectangleF LayerBounds(ReelElement element, float width, float height)
+        {
+            float w = Math.Max(1, Math.Min(width * 4f, width * element.Width / 100));
+            float h = Math.Max(1, Math.Min(height * 4f, height * element.Height / 100));
+            if (element.HasLockedGridShape)
+            {
+                w = Math.Min(w, height * 4 * element.GridRatio);
+                h = w / element.GridRatio;
+            }
+            if (element.Kind == "Main") w = h = Math.Min(w,h);
+            return new RectangleF(width * element.X / 100 - w / 2, height * element.Y / 100 - h / 2, w, h);
+        }
+
+        internal static PointF[] LayerCorners(ReelElement element, float width, float height)
+        {
+            double tilt = Math.Max(-82, Math.Min(82, element.Tilt)) * Math.PI / 180;
+            float depth = Math.Max(-.85f, Math.Min(.85f, element.Perspective / 100f + .72f * (float)Math.Sin(tilt)));
+            float near = (1-depth/2)*width/2, far = (1+depth/2)*width/2, half = height*(float)Math.Cos(tilt)/2;
+            var corners = new[] { new PointF(-near,-half), new PointF(near,-half), new PointF(far,half), new PointF(-far,half) };
+            if (element.Corners != null && element.Corners.Length == 8)
+                for (int i=0;i<corners.Length;i++)
+                {
+                    float x = element.Corners[i*2], y = element.Corners[i*2+1];
+                    if (Finite(x) && Finite(y))
+                        corners[i] = new PointF(corners[i].X + width*Math.Max(-5,Math.Min(5,x)),
+                            corners[i].Y + height*Math.Max(-5,Math.Min(5,y)));
+                }
+            return corners;
+        }
+
+        private void DrawElement(Graphics graphics, ReelElement element, long frame)
+        {
+            var bounds = LayerBounds(element, settings.Width, settings.Height);
+            float width = bounds.Width, height = bounds.Height;
+            if (!Finite(bounds.X) || !Finite(bounds.Y) || !Finite(width) || !Finite(height) ||
+                !Finite(element.Rotation) || !Finite(element.Tilt) || !Finite(element.Perspective) || !(element.Opacity > 0)) return;
+            float opacity = Math.Min(1, element.Opacity / 100);
+            bool warp = Math.Abs(element.Perspective) >= .001f || Math.Abs(element.Tilt) >= .001f ||
+                (element.Corners != null && element.Corners.Any(value => value != 0));
+            var state = graphics.Save();
+            try
+            {
+                graphics.TranslateTransform(bounds.Left + width / 2, bounds.Top + height / 2);
+                graphics.RotateTransform(element.Rotation % 360);
+                if (!warp && opacity == 1)
+                {
+                    DrawElementContents(graphics, element, width, height, frame);
+                    return;
+                }
+                float padding = UseGlow(element.Id, element.Kind == "Main" || element.Kind == "Image carousel") ? GlowReach() : 0;
+                if (settings.ShowFrame && OwnsSelectionFrame(element))
+                {
+                    bool moving = MovingLayer(element);
+                    int columns = element.Kind == "Jumping list" ? 1 : Math.Max(1, Math.Min(64, element.Columns));
+                    int rows = moving || element.Kind == "Jumping strip" ? 1 : Math.Max(1, Math.Min(64, element.Rows));
+                    float side = Math.Min(width / columns, height / rows);
+                    float diameter = side * (FrameOpening + 2f * FrameEdge(FrameOpening)) / (Opening + 2f * FrameEdge(Opening));
+                    padding = Math.Max(padding, Math.Max(0, (diameter - (moving ? 0 : side)) / 2));
+                }
+                padding = Math.Min(padding, Math.Max(settings.Width, settings.Height));
+                float rasterWidth = width + 2 * padding, rasterHeight = height + 2 * padding;
+                int w = Math.Max(1, Math.Min(2048, (int)Math.Ceiling(rasterWidth)));
+                int h = Math.Max(1, Math.Min(2048, (int)Math.Ceiling(rasterHeight)));
+                using (var layer = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+                {
+                    using (var raster = Graphics.FromImage(layer))
+                    {
+                        raster.InterpolationMode = InterpolationMode.NearestNeighbor;
+                        raster.PixelOffsetMode = PixelOffsetMode.Half;
+                        raster.TranslateTransform(w / 2f, h / 2f);
+                        raster.ScaleTransform(w / rasterWidth, h / rasterHeight);
+                        DrawElementContents(raster, element, width, height, frame);
+                    }
+                    if (!warp) PaintImage(graphics, layer, new RectangleF(-rasterWidth/2,-rasterHeight/2,rasterWidth,rasterHeight), opacity);
+                    else
+                    {
+                        var corners = LayerCorners(element,width,height);
+                        var map = new QuadMapping(corners);
+                        float padX = padding / width, padY = padding / height;
+                        var target = map.Bounds(padX, padY);
+                        if (target.Width < .01f || target.Height < .01f) return;
+                        using (var projected = ProjectLayer(layer,map,target,padX,padY))
+                            PaintImage(graphics, projected, target, opacity);
+                    }
+                }
+            }
+            finally { graphics.Restore(state); }
+        }
+
+        private static bool Finite(float value) { return !Single.IsNaN(value) && !Single.IsInfinity(value); }
+
+        private sealed class QuadMapping
+        {
+            private readonly PointF[] points;
+            private readonly double a,b,c,d,e,f,g,h;
+            private readonly bool projective;
+
+            public QuadMapping(PointF[] points)
+            {
+                this.points = points;
+                PointF p = points[0], q = points[1], r = points[2], s = points[3];
+                double x1=q.X-r.X, x2=s.X-r.X, x3=p.X-q.X+r.X-s.X;
+                double y1=q.Y-r.Y, y2=s.Y-r.Y, y3=p.Y-q.Y+r.Y-s.Y;
+                double divisor=x1*y2-x2*y1;
+                if (Math.Abs(divisor)<1e-8) return;
+                double sign = 0;
+                for (int i=0;i<4;i++)
+                {
+                    var v=points[i]; var w=points[(i+1)%4]; var t=points[(i+2)%4];
+                    double cross=(w.X-v.X)*(t.Y-w.Y)-(w.Y-v.Y)*(t.X-w.X);
+                    if (Math.Abs(cross)<1e-6 || (i>0 && Math.Sign(cross)!=sign)) return;
+                    sign = Math.Sign(cross);
+                }
+                g=(x3*y2-x2*y3)/divisor; h=(x1*y3-x3*y1)/divisor;
+                a=q.X*(1+g)-p.X; b=s.X*(1+h)-p.X; c=p.X;
+                d=q.Y*(1+g)-p.Y; e=s.Y*(1+h)-p.Y; f=p.Y;
+                projective = true;
+            }
+
+            public RectangleF Bounds(float padX, float padY)
+            {
+                var outline = points;
+                if (projective && (padX > 0 || padY > 0))
+                {
+                    var expanded = new PointF[4];
+                    while (padX > .001f || padY > .001f)
+                    {
+                        if (Forward(-padX, -padY, out expanded[0]) && Forward(1+padX, -padY, out expanded[1]) &&
+                            Forward(1+padX, 1+padY, out expanded[2]) && Forward(-padX, 1+padY, out expanded[3]))
+                        { outline = expanded; break; }
+                        padX /= 2; padY /= 2;
+                    }
+                }
+                return RectangleF.FromLTRB(outline.Min(p => p.X), outline.Min(p => p.Y), outline.Max(p => p.X), outline.Max(p => p.Y));
+            }
+
+            private bool Forward(double u, double v, out PointF point)
+            {
+                double denominator = 1+g*u+h*v;
+                if (denominator < .2) { point = PointF.Empty; return false; }
+                point = new PointF((float)((a*u+b*v+c)/denominator), (float)((d*u+e*v+f)/denominator));
+                return true;
+            }
+
+            public bool TryMap(double x, double y, out double u, out double v)
+            {
+                if (!projective)
+                {
+                    double first, second;
+                    if (Barycentric(points[0],points[1],points[2],x,y,out first,out second))
+                    { u=first+second; v=second; return true; }
+                    if (Barycentric(points[0],points[2],points[3],x,y,out first,out second))
+                    { u=first; v=first+second; return true; }
+                    u=v=0; return false;
+                }
+                double m=a-x*g,n=b-x*h,k=d-y*g,l=e-y*h;
+                double divisor=m*l-n*k;
+                if (Math.Abs(divisor)<1e-12) { u=v=0; return false; }
+                u=((x-c)*l-n*(y-f))/divisor;
+                v=(m*(y-f)-(x-c)*k)/divisor;
+                return true;
+            }
+
+            private static bool Barycentric(PointF p, PointF q, PointF r, double x, double y, out double u, out double v)
+            {
+                double a=q.X-p.X,b=r.X-p.X,c=q.Y-p.Y,d=r.Y-p.Y, divisor=a*d-b*c;
+                if (Math.Abs(divisor)<1e-12) { u=v=0; return false; }
+                u=((x-p.X)*d-b*(y-p.Y))/divisor;
+                v=(a*(y-p.Y)-(x-p.X)*c)/divisor;
+                return u>=0 && v>=0 && u+v<=1;
+            }
+        }
+
+        private static Bitmap ProjectLayer(Bitmap source, QuadMapping map, RectangleF bounds, float padX, float padY)
+        {
+            int w = source.Width, h = source.Height;
+            int width = Math.Max(1,Math.Min(2048,(int)Math.Ceiling(bounds.Width)));
+            int height = Math.Max(1,Math.Min(2048,(int)Math.Ceiling(bounds.Height)));
+            var target = new Bitmap(width,height,PixelFormat.Format32bppArgb);
+            try
+            {
+                var input = new int[w*h];
+                var src = source.LockBits(new Rectangle(0,0,w,h),ImageLockMode.ReadOnly,PixelFormat.Format32bppArgb);
+                try { Marshal.Copy(src.Scan0,input,0,input.Length); }
+                finally { source.UnlockBits(src); }
+                var row = new int[width];
+                var dst = target.LockBits(new Rectangle(0,0,width,height),ImageLockMode.WriteOnly,PixelFormat.Format32bppArgb);
+                try
+                {
+                    for (int y=0;y<height;y++)
+                    {
+                        double dy=bounds.Top+(y+.5)*bounds.Height/height;
+                        for (int x=0;x<width;x++)
+                        {
+                            double u,v;
+                            double dx=bounds.Left+(x+.5)*bounds.Width/width;
+                            row[x] = 0;
+                            if (!map.TryMap(dx,dy,out u,out v)) continue;
+                            u = (u+padX)/(1+2*padX);
+                            v = (v+padY)/(1+2*padY);
+                            if (u>=0 && v>=0 && u<1 && v<1) row[x] = input[(int)(v*h)*w+(int)(u*w)];
+                        }
+                        Marshal.Copy(row,0,IntPtr.Add(dst.Scan0,y*dst.Stride),row.Length);
+                    }
+                }
+                finally { target.UnlockBits(dst); }
+                return target;
+            }
+            catch { target.Dispose(); throw; }
+        }
+
+        private int SourceImageIndex(ReelElement element)
+        {
+            if (String.IsNullOrEmpty(element.ImageName)) return 0;
+            int index = Array.FindIndex(inputs, input => String.Equals(Path.GetFileName(input.Path), element.ImageName, StringComparison.OrdinalIgnoreCase));
+            return items.Count == 0 && index >= 0 ? index % centers.Length : index;
+        }
+
+        private void DrawElementContents(Graphics graphics, ReelElement element, float width, float height, long frame)
+        {
+            var bounds = new RectangleF(-width / 2, -height / 2, width, height);
+            bool glow = UseGlow(element.Id, element.Kind == "Main" || element.Kind == "Image carousel");
+            if (element.Kind == "Color panel" || element.Kind == "Caption" || element.Kind == "Text")
+            {
+                if (element.Kind == "Color panel")
+                    using (var fill = new SolidBrush(Color.FromArgb(element.Color))) graphics.FillRectangle(fill, bounds);
+                else DrawLayerText(graphics, element, bounds);
+                return;
+            }
+            if (element.Kind == "Image")
+            {
+                int index = SourceImageIndex(element);
+                if (index >= 0) DrawItem(graphics, index, frame, bounds, glow);
+                Image image;
+                if (settings.EditorImages != null && !String.IsNullOrEmpty(element.ImageName) &&
+                    settings.EditorImages.TryGetValue(element.ImageName, out image))
+                    PaintImage(graphics, image, Fit(image.Size, bounds, false), .5f);
+                return;
+            }
+
+            if (element.Kind == "Main" || element.Kind == "Image carousel")
+            {
+                var selection = CustomSelection(element, frame);
+                DrawMainImages(graphics, bounds, selection.Index, selection.Previous, selection.Progress, frame, selection.Transition, glow);
+                return;
+            }
+
+            double position = LayerPosition(element, frame);
+            long active = (long)Math.Floor(position + (MovingLayer(element) ? .5 : 0));
+            bool vertical = element.Kind == "Jumping list";
+            bool moving = MovingLayer(element);
+            int columns = vertical ? 1 : Math.Max(1, Math.Min(64, element.Columns));
+            int rows = element.Kind == "Jumping strip" ? 1 : Math.Max(1, Math.Min(64, element.Rows));
+            float gap = Math.Min(settings.Gap, Math.Min(width / columns, height / (moving ? 1 : rows)) * .8f);
+            float cellWidth = width / columns, cellHeight = height / (moving ? 1 : rows);
+            float areaWidth = Math.Max(1, cellWidth - gap), areaHeight = Math.Max(1, cellHeight - gap);
+            float side = Math.Min(areaWidth, areaHeight);
+            float frameScale = side / (Opening + 2f * FrameEdge(Opening));
+            if (moving)
+            {
+                int direction = element.Reverse ? -1 : 1;
+                float frameX = element.Kind == "Moving strip with jumping frame" ? (float)(active - position) * cellWidth * direction : 0;
+                if (settings.ShowFrame && element.FrameBehind) DrawElementFrame(graphics, frame, frameX, 0, frameScale);
+                var clip = graphics.Save();
+                float haloReach = glow ? GlowReach() : 0;
+                graphics.SetClip(RectangleF.Inflate(bounds, 0, haloReach), CombineMode.Intersect);
+                long first = (long)Math.Floor(position - columns / 2.0) - 1;
+                long last = (long)Math.Ceiling(position + columns / 2.0) + 1;
+                for (long i = first; i <= last; i++)
+                {
+                    float x = (float)(i - position) * cellWidth * direction;
+                    DrawItem(graphics, LayerImage(element, i), frame, new RectangleF(x-areaWidth/2, -areaHeight/2, areaWidth, areaHeight), glow);
+                }
+                graphics.Restore(clip);
+                if (settings.ShowFrame && !element.FrameBehind) DrawElementFrame(graphics, frame, frameX, 0, frameScale);
+                return;
+            }
+
+            int perPage = columns * rows;
+            int count = items.Count == 0 ? perPage : LayerItemCount(element);
+            int selected = (int)((active % count + count) % count);
+            int firstItem = selected / perPage * perPage;
+            int selectedSlot = selected - firstItem;
+            float frameCenterX = bounds.Left + (selectedSlot % columns + .5f) * cellWidth;
+            float frameCenterY = bounds.Top + (selectedSlot / columns + .5f) * cellHeight;
+            if (settings.ShowFrame && element.FrameBehind) DrawElementFrame(graphics, frame, frameCenterX, frameCenterY, frameScale);
+            int visible = Math.Min(count - firstItem, perPage);
+            for (int slot = 0; slot < visible; slot++)
+            {
+                float x = bounds.Left + (slot % columns + .5f) * cellWidth;
+                float y = bounds.Top + (slot / columns + .5f) * cellHeight;
+                int index = items.Count == 0 ? firstItem + slot : LayerImage(element, firstItem + slot);
+                DrawItem(graphics, index, frame, new RectangleF(x-areaWidth/2, y-areaHeight/2, areaWidth, areaHeight), glow);
+            }
+            if (settings.ShowFrame && !element.FrameBehind) DrawElementFrame(graphics, frame, frameCenterX, frameCenterY, frameScale);
+        }
+
+        private sealed class TextFragment : IDisposable
+        {
+            public string Text;
+            public Font Font;
+            public ReelTextRun Style;
+            public float Width, Ascent, Descent;
+            public void Dispose() { Font.Dispose(); }
+        }
+
+        private sealed class TextLine
+        {
+            public readonly List<TextFragment> Parts = new List<TextFragment>();
+            public float Width, Ascent, Descent;
+            public void Add(TextFragment part)
+            {
+                Parts.Add(part); Width += part.Width;
+                Ascent = Math.Max(Ascent, part.Ascent);
+                Descent = Math.Max(Descent, part.Descent);
+            }
+        }
+
+        private void DrawLayerText(Graphics graphics, ReelElement layer, RectangleF bounds)
+        {
+            string content = (layer.Caption ?? "").Replace("\r\n", "\n").Replace('\r', '\n');
+            if (content.Length == 0) return;
+            bool wrap = layer.Kind == "Text";
+            var fallback = layer.BaseTextStyle();
+            var runs = layer.TextRuns ?? new ReelTextRun[0];
+            float outline = Math.Max(0, layer.OutlineWidth) * settings.Height / 1080f;
+            float availableWidth = Math.Max(1, bounds.Width - outline * 2);
+            var lines = new List<TextLine> { new TextLine() };
+            var fragments = new List<TextFragment>();
+            var paths = new List<KeyValuePair<int, GraphicsPath>>();
+            var state = graphics.Save();
+            using (var format = (StringFormat)StringFormat.GenericTypographic.Clone())
+            using (var border = new GraphicsPath())
+            try
+            {
+                format.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces | StringFormatFlags.NoWrap;
+                int runIndex = 0, end = runs.Length == 0 ? 0 : runs[0].Length;
+                var currentLine = lines[0];
+                foreach (System.Text.RegularExpressions.Match token in System.Text.RegularExpressions.Regex.Matches(content, "\\n|[^\\S\\n]+|[^\\s]+"))
+                {
+                    if (token.Value == "\n" && !wrap) break;
+                    int firstPart = fragments.Count;
+                    int stop = token.Index + token.Length;
+                    for (int start = token.Index; start < stop;)
+                    {
+                        while (runIndex < runs.Length && start >= end)
+                        {
+                            runIndex++;
+                            if (runIndex < runs.Length) end += Math.Max(0, runs[runIndex].Length);
+                        }
+                        var style = runIndex < runs.Length ? runs[runIndex] : fallback;
+                        int limit = runIndex < runs.Length ? Math.Min(stop, end) : stop;
+                        string text = token.Value == "\n" ? "" : content.Substring(start, limit - start);
+                        var font = CreateLayerFont(style.Font, bounds.Height * style.Size / 100, style.Style & (FontStyle.Bold | FontStyle.Italic));
+                        var face = font.FontFamily;
+                        float scale = font.Size / face.GetEmHeight(font.Style);
+                        fragments.Add(new TextFragment { Text = text, Style = style, Font = font,
+                            Width = text.Length == 0 ? 0 : graphics.MeasureString(text, font, Int32.MaxValue, format).Width,
+                            Ascent = scale * face.GetCellAscent(font.Style), Descent = scale * face.GetCellDescent(font.Style) });
+                        start = limit;
+                    }
+                    if (token.Value == "\n")
+                    {
+                        var metrics = fragments[firstPart];
+                        if (currentLine.Parts.Count == 0) currentLine.Add(metrics);
+                        currentLine = new TextLine();
+                        currentLine.Add(metrics);
+                        lines.Add(currentLine);
+                        continue;
+                    }
+                    bool spaces = Char.IsWhiteSpace(token.Value[0]);
+                    float width = 0;
+                    for (int i = firstPart; i < fragments.Count; i++) width += fragments[i].Width;
+                    if (wrap && !spaces && currentLine.Width > 0 && currentLine.Width + width > availableWidth)
+                    {
+                        currentLine = new TextLine();
+                        lines.Add(currentLine);
+                    }
+                    for (int i = firstPart; i < fragments.Count; i++) currentLine.Add(fragments[i]);
+                }
+                float totalHeight = lines.Sum(line => line.Ascent + line.Descent);
+                float y = bounds.Top + Math.Max(outline, (bounds.Height - totalHeight) / 2);
+                foreach (var line in lines)
+                {
+                    float contentWidth = line.Width;
+                    for (int i = line.Parts.Count - 1; i >= 0 && String.IsNullOrWhiteSpace(line.Parts[i].Text); i--)
+                        contentWidth -= line.Parts[i].Width;
+                    float left = bounds.Left + outline;
+                    float spare = Math.Max(0, availableWidth - contentWidth);
+                    if (layer.TextAlignment == "Right") left += spare;
+                    else if (layer.TextAlignment != "Left") left += spare / 2;
+                    foreach (var part in line.Parts)
+                    {
+                        if (part.Text.Length == 0) continue;
+                        float baseline = y + line.Ascent;
+                        // Overlapping contours in fonts such as Bahnschrift must fill as one glyph.
+                        var path = new GraphicsPath(FillMode.Winding);
+                        paths.Add(new KeyValuePair<int, GraphicsPath>(part.Style.Color, path));
+                        if (!String.IsNullOrWhiteSpace(part.Text))
+                            path.AddString(part.Text, part.Font.FontFamily, (int)part.Font.Style, part.Font.Size,
+                                new PointF(left, baseline - part.Ascent), format);
+                        float weight = Math.Max(1, part.Font.Size / 16);
+                        if ((part.Style.Style & FontStyle.Underline) != 0)
+                            path.AddRectangle(new RectangleF(left, baseline + weight, part.Width, weight));
+                        if ((part.Style.Style & FontStyle.Strikeout) != 0)
+                            path.AddRectangle(new RectangleF(left, baseline - part.Font.Size / 3, part.Width, weight));
+                        if (outline > 0 && path.PointCount > 0) border.AddPath(path, false);
+                        left += part.Width;
+                    }
+                    y += line.Ascent + line.Descent;
+                }
+                graphics.SetClip(bounds, CombineMode.Intersect);
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                if (outline > 0 && border.PointCount > 0)
+                    using (var pen = new Pen(Color.FromArgb(layer.OutlineColor), outline * 2) { LineJoin = LineJoin.Round })
+                        graphics.DrawPath(pen, border);
+                foreach (var path in paths)
+                    if (path.Value.PointCount > 0)
+                        using (var fill = new SolidBrush(Color.FromArgb(path.Key))) graphics.FillPath(fill, path.Value);
+            }
+            finally
+            {
+                foreach (var path in paths) path.Value.Dispose();
+                foreach (var part in fragments) part.Dispose();
+                graphics.Restore(state);
+            }
+        }
+
+        internal static Font CreateLayerFont(string name, float size, FontStyle style, GraphicsUnit unit = GraphicsUnit.Pixel)
+        {
+            float fontSize = Finite(size) ? Math.Max(1, Math.Min(4096, size)) : 18;
+            try { return new Font(String.IsNullOrEmpty(name) ? "Segoe UI" : name, fontSize, style, unit); }
+            catch (ArgumentException)
+            {
+                try { return new Font(name, fontSize, style & (FontStyle.Underline | FontStyle.Strikeout), unit); }
+                catch (ArgumentException) { return new Font("Segoe UI", fontSize, style, unit); }
+            }
+        }
+
+        private void DrawElementFrame(Graphics graphics, long frame, float x, float y, float scale)
+        {
+            var state = graphics.Save();
+            graphics.TranslateTransform(x, y);
+            graphics.ScaleTransform(scale, scale);
+            DrawFrame(graphics, frame, 0, 0);
+            graphics.Restore(state);
+        }
+
+        private void DrawBuiltInMain(Graphics graphics, bool upper, int index, double position, long frame)
+        {
+            RectangleF area = MainArea(upper);
+            float angle = upper ? layout.UpperMainAngle : layout.MainAngle;
+            var state = graphics.Save();
+            using (var rotation = new Matrix())
+            {
+                rotation.RotateAt(angle, new PointF(area.Left+area.Width/2, area.Top+area.Height/2));
+                graphics.MultiplyTransform(rotation);
+                var selection = BuiltInSelection(upper, index, position, frame, false);
+                DrawMainImages(graphics, area, selection.Index, selection.Previous, selection.Progress, frame, selection.Transition,
+                    UseGlow(upper ? "upper-main" : "lower-main", true));
+            }
+            graphics.Restore(state);
         }
 
         private RectangleF MainArea(bool mirrored)
         {
-            float x = mirrored ? 100 - layout.MainX : layout.MainX;
-            float y = mirrored ? 100 - layout.MainY : layout.MainY;
-            float height = settings.Height * layout.MainHeight / 100f;
+            float x = layout.MainPositionX(mirrored);
+            float y = layout.MainPositionY(mirrored);
+            float height = settings.Height * (mirrored && layout.UpperMainHeight > 0 ? layout.UpperMainHeight : layout.MainHeight) / 100f;
             float width = settings.Production.Template == "Double filmstrip" ? settings.Width / 2f :
                 settings.Production.Template == "Diagonal wall" ? height : settings.Width;
             return new RectangleF(settings.Width * x / 100f - width / 2, settings.Height * y / 100f - height / 2, width, height);
@@ -4617,8 +5545,16 @@ namespace AnimationTools
         {
             var config = settings.Production;
             if (config.Vignette <= 0 || config.VignetteReach <= 0) return;
-            float x = layout.MainX < 50 ? 0 : settings.Width;
-            float y = layout.MainY < 50 ? 0 : settings.Height;
+            string corner = config.VignetteCorner ?? "";
+            bool left = corner == "Top left" || corner == "Bottom left";
+            bool top = corner == "Top left" || corner == "Top right";
+            if (String.IsNullOrEmpty(corner) || corner == "Nearest corner to Main")
+            {
+                left = layout.MainX < 50;
+                top = layout.MainY < 50;
+            }
+            float x = left ? 0 : settings.Width;
+            float y = top ? 0 : settings.Height;
             float reach = Math.Max(settings.Width, settings.Height) * config.VignetteReach / 100f;
             using (var shape = new GraphicsPath())
             {
@@ -4672,25 +5608,79 @@ namespace AnimationTools
             return new RectangleF(settings.Width * x / 100f - size / 2, settings.Height * y / 100f - size / 2, size, size);
         }
 
-        private void DrawBackdrop(Graphics graphics, double position, int index, long frame)
+        private struct ImageSelection
+        {
+            public int Index, Previous;
+            public long Visit, PreviousVisit;
+            public float Progress;
+            public ReelTransition Transition;
+        }
+
+        private ImageSelection BuiltInSelection(bool upper, int index, double position, long frame, bool phaseWrapped)
         {
             var config = settings.Production;
-            if (!config.Backdrop || config.BackdropOpacity <= 0) return;
+            var transition = (upper ? config.UpperMainTransition : config.LowerMainTransition) ?? config.DefaultTransition();
+            long visit = unchecked((frame / StripFrames + (phaseWrapped ? 1 : 0)) * centers.Length + index);
+            return new ImageSelection { Index = index, Previous = (index + centers.Length - 1) % centers.Length,
+                Visit = visit, PreviousVisit = visit == 0 ? centers.Length - 1 : visit - 1,
+                Progress = TransitionProgress(position, index, transition), Transition = transition };
+        }
+
+        private ImageSelection CustomSelection(ReelElement element, long frame)
+        {
+            var timing = LinkedTiming(element);
+            var transition = element.MainTransition ?? settings.Production.DefaultTransition();
+            double position = LayerPosition(timing, frame) + (MovingLayer(timing) ? .5 : 0);
+            long active = (long)Math.Floor(position);
+            if (!(timing.Speed > 0) || !Finite(timing.Speed))
+            {
+                int index = LayerImage(timing, active);
+                return new ImageSelection { Index = index, Previous = index, Progress = 1, Transition = transition };
+            }
+            bool reverse = timing.Reverse && !MovingLayer(timing);
+            int direction = reverse ? -1 : 1;
+            double elapsed = reverse ? 1 - (position - active) : position - active;
+            long period = LayerPeriod(timing);
+            int count = LayerItemCount(timing);
+            double frames = (double)period / count;
+            double transitionFrames = Math.Min(frames, transition.Length * settings.Fps / 1000.0);
+            long visit = unchecked((frame / period) * count * direction + active);
+            return new ImageSelection { Index = LayerImage(timing, active), Previous = LayerImage(timing, active - direction),
+                Visit = visit, PreviousVisit = !reverse && visit == 0 ? count - 1 : visit - direction,
+                Progress = transitionFrames > 0 ? (float)(elapsed * frames / transitionFrames) : 1, Transition = transition };
+        }
+
+        private void DrawCustomBackdrop(Graphics graphics, long frame)
+        {
+            var source = backdropSource;
+            if (source == null) return;
+            if (source.Kind == "Image")
+            {
+                int index = SourceImageIndex(source);
+                if (index >= 0)
+                    DrawBackdrop(graphics, new ImageSelection { Index = index, Previous = index, Progress = 1 }, frame);
+                return;
+            }
+            DrawBackdrop(graphics, CustomSelection(source, frame), frame);
+        }
+
+        private void DrawBackdrop(Graphics graphics, ImageSelection selection, long frame)
+        {
+            var config = settings.Production;
+            int index = selection.Index, previous = selection.Previous;
             float opacity = Math.Min(1, config.BackdropOpacity / 100f);
-            long visit = unchecked(frame / StripFrames * centers.Length + index);
-            var nextArea = BackdropArea(visit);
-            if (!config.BackdropTransition)
+            var nextArea = BackdropArea(selection.Visit);
+            if (!config.BackdropTransition || index == previous || selection.Progress >= 1)
             {
                 DrawItem(graphics, index, frame, nextArea, false, opacity);
                 return;
             }
-            var prevArea = BackdropArea(visit == 0 ? centers.Length - 1 : visit - 1);
-            int previous = (index + centers.Length - 1) % centers.Length;
+            var prevArea = BackdropArea(selection.PreviousVisit);
             var union = RectangleF.Union(prevArea, nextArea);
             var footprint = RectangleF.Union(ImageBounds(previous, prevArea), ImageBounds(index, nextArea));
-            DrawTransition(graphics, union, footprint, TransitionProgress(position, index), index != previous,
+            DrawTransition(graphics, union, footprint, selection.Progress, true,
                 (rect, amount, tint) => DrawItem(graphics, previous, frame, OffsetArea(prevArea, union, rect), false, opacity * amount, tint),
-                (rect, amount, tint) => DrawItem(graphics, index, frame, OffsetArea(nextArea, union, rect), false, opacity * amount, tint));
+                (rect, amount, tint) => DrawItem(graphics, index, frame, OffsetArea(nextArea, union, rect), false, opacity * amount, tint), selection.Transition);
         }
 
         private static RectangleF OffsetArea(RectangleF child, RectangleF parent, RectangleF target)
@@ -4699,11 +5689,11 @@ namespace AnimationTools
             return child;
         }
 
-        private float TransitionProgress(double position, int index)
+        private float TransitionProgress(double position, int index, ReelTransition transition = null)
         {
             double distance = Wrap(position - centers[index]);
             double span = Wrap(centers[(index + 1) % centers.Length] - centers[index]);
-            double duration = Math.Min(span * StripFrames / stripLength, settings.Production.TransitionMs * (settings.Fps / 1000.0));
+            double duration = Math.Min(span * StripFrames / stripLength, (transition == null ? settings.Production.TransitionMs : transition.Length) * (settings.Fps / 1000.0));
             return duration > 0 ? (float)(distance * StripFrames / stripLength / duration) : 1;
         }
 
@@ -4712,13 +5702,13 @@ namespace AnimationTools
             return Fit(items.Count == 0 ? new Size(1, 1) : items[index].Size, area, false);
         }
 
-        private void DrawMain(Graphics graphics, RectangleF area, int index, double position, long frame)
+        private void DrawMainImages(Graphics graphics, RectangleF area, int index, int old, float progress, long frame, ReelTransition transition, bool glow)
         {
-            int old = (index + centers.Length - 1) % centers.Length;
             var footprint = RectangleF.Union(ImageBounds(old, area), ImageBounds(index, area));
-            DrawTransition(graphics, area, footprint, TransitionProgress(position, index), index != old,
-                (rect, opacity, tint) => DrawItem(graphics, old, frame, rect, true, opacity, tint),
-                (rect, opacity, tint) => DrawItem(graphics, index, frame, rect, true, opacity, tint));
+            DrawTransition(graphics, area, footprint, progress, index != old,
+                (rect, opacity, tint) => DrawItem(graphics, old, frame, rect, glow, opacity, tint),
+                (rect, opacity, tint) => DrawItem(graphics, index, frame, rect, glow, opacity, tint), transition,
+                glow ? GlowReach() : 0);
         }
 
         private void DrawClips(Graphics graphics, long frame, RectangleF area)
@@ -4752,10 +5742,10 @@ namespace AnimationTools
 
 
         private void DrawTransition(Graphics g, RectangleF area, RectangleF footprint, float p, bool different,
-            Action<RectangleF, float, Color?> outgoing, Action<RectangleF, float, Color?> incoming)
+            Action<RectangleF, float, Color?> outgoing, Action<RectangleF, float, Color?> incoming, ReelTransition custom = null, float halo = 0)
         {
-            var options = settings.Production;
-            string transition = options.Transition;
+            var options = custom ?? settings.Production.DefaultTransition();
+            string transition = options.Effect;
             if (!different || p >= 1 || transition == "Cut")
             {
                 incoming(area, 1, null);
@@ -4763,7 +5753,7 @@ namespace AnimationTools
             }
 
             var state = g.Save();
-            g.SetClip(area, CombineMode.Intersect);
+            g.SetClip(RectangleF.Inflate(area, halo, halo), CombineMode.Intersect);
             switch (transition)
             {
                 case "Crossfade":
@@ -4780,13 +5770,13 @@ namespace AnimationTools
                     slide(area, 1 - Math.Abs(2 * p - 1), Color.White);
                     break;
                 case "Glitch":
-                    DrawGlitchTransition(g, area, footprint, p, outgoing, incoming);
+                    DrawGlitchTransition(g, area, footprint, p, outgoing, incoming, options.Glitch);
                     break;
                 case "Pixel burn":
                     DrawPixelBurn(g, area, footprint, p, outgoing, incoming);
                     break;
                 case "Laser wipe":
-                    DrawLaser(g, area, footprint, p, outgoing, incoming);
+                    DrawLaser(g, area, footprint, p, outgoing, incoming, options);
                     break;
                 default:
                     incoming(area, 1, null);
@@ -4796,10 +5786,9 @@ namespace AnimationTools
         }
 
         private void DrawGlitchTransition(Graphics g, RectangleF area, RectangleF footprint, float p,
-            Action<RectangleF, float, Color?> outgoing, Action<RectangleF, float, Color?> incoming)
+            Action<RectangleF, float, Color?> outgoing, Action<RectangleF, float, Color?> incoming, string style)
         {
             outgoing(area, 1, null);
-            string style = settings.Production.GlitchTransition;
             bool classic = style == "Classic";
             if (classic) footprint = area;
             else g.SetClip(footprint, CombineMode.Intersect);
@@ -4867,11 +5856,11 @@ namespace AnimationTools
         }
 
         private void DrawLaser(Graphics g, RectangleF area, RectangleF footprint, float p,
-            Action<RectangleF, float, Color?> outgoing, Action<RectangleF, float, Color?> incoming)
+            Action<RectangleF, float, Color?> outgoing, Action<RectangleF, float, Color?> incoming, ReelTransition transition)
         {
             outgoing(area, 1, null);
             g.SetClip(footprint, CombineMode.Intersect);
-            double angle = settings.Production.LaserAngle * Math.PI / 180;
+            double angle = transition.Angle * Math.PI / 180;
             float ux = (float)Math.Cos(angle), uy = (float)Math.Sin(angle);
             float radius = (Math.Abs(ux) * footprint.Width + Math.Abs(uy) * footprint.Height) / 2;
             float reach = footprint.Width + footprint.Height;
@@ -4885,7 +5874,7 @@ namespace AnimationTools
                 incoming(area, 1, null);
                 g.Restore(clip);
                 g.SetClip(beam, CombineMode.Intersect);
-                var color = Color.FromArgb(settings.Production.LaserColor);
+                var color = Color.FromArgb(transition.Color);
                 outgoing(area, .88f, color);
                 incoming(area, .88f, color);
             }
@@ -4910,16 +5899,17 @@ namespace AnimationTools
             return (float)(2 * Math.Sqrt((double)x * x + (double)y * y)) + 2 * Opening;
         }
 
-        private void DrawAngledStrip(Graphics g, ReelStrip strip, double position, long frame, bool reverse)
+        private void DrawAngledStrip(Graphics g, ReelStrip strip, double position, long frame, bool reverse, bool frameOnly)
         {
+            if (frameOnly && !settings.ShowFrame) return;
             var state = g.Save();
             g.TranslateTransform(settings.Width * strip.X / 100f, settings.Height * strip.Y / 100f);
             g.RotateTransform(strip.Angle);
             float scale = Math.Max(1, settings.Height * strip.Height / 100f) / Opening;
             g.ScaleTransform(scale, scale);
             float offset = strip.FrameOffset * settings.Width / (100f * scale);
-            DrawStrip(g, offset, 0, position, frame, VisibleSpan(strip) / scale + 2 * Math.Abs(offset), reverse, 1);
-            if (settings.ShowFrame) DrawFrame(g, frame, offset, 0);
+            if (frameOnly) DrawFrame(g, frame, offset, 0);
+            else DrawStrip(g, offset, 0, position, frame, VisibleSpan(strip) / scale + 2 * Math.Abs(offset), reverse, 1);
             g.Restore(state);
         }
 
@@ -4973,14 +5963,23 @@ namespace AnimationTools
             graphics.Restore(state);
         }
 
-        private void DrawItem(Graphics graphics, int index, long frame, RectangleF area, bool main = false, float opacity = 1, Color? tint = null)
+        private void DrawItem(Graphics graphics, int index, long frame, RectangleF area, bool glow = false, float opacity = 1, Color? tint = null)
         {
             if (items.Count == 0)
             {
                 Color[] colors = { Color.CornflowerBlue, Color.MediumOrchid, Color.MediumSeaGreen, Color.Coral, Color.SteelBlue };
                 var square = Fit(new Size(1, 1), area, false);
-                using (var brush = new SolidBrush(Color.FromArgb((int)(255 * opacity), tint ?? colors[index]))) graphics.FillRectangle(brush, square);
-                using (var font = new Font("Segoe UI", Math.Max(12f, square.Height / 5), FontStyle.Bold, GraphicsUnit.Pixel))
+                if (glow && !tint.HasValue)
+                {
+                    if (placeholderGlowSource == null)
+                    {
+                        placeholderGlowSource = new Bitmap(1, 1);
+                        placeholderGlowSource.SetPixel(0, 0, Color.White);
+                    }
+                    DrawGlow(graphics, placeholderGlowSource, -1, 0, square, opacity);
+                }
+                using (var brush = new SolidBrush(Color.FromArgb((int)(255 * opacity), tint ?? colors[index % colors.Length]))) graphics.FillRectangle(brush, square);
+                using (var font = new Font("Segoe UI", Math.Max(1f, square.Height / 4), FontStyle.Bold, GraphicsUnit.Pixel))
                 using (var center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                     graphics.DrawString((index + 1).ToString(), font, Brushes.White, square, center);
                 return;
@@ -4988,31 +5987,43 @@ namespace AnimationTools
             var item = items[index];
             var rect = Fit(item.Size, area, false);
             var image = item.Frame(frame);
-            if (main && !tint.HasValue && opacity >= 1 && settings.Glow && settings.GlowIntensity > 0) DrawGlow(graphics, image, index, item.FrameIndex, rect);
+            if (glow && !tint.HasValue) DrawGlow(graphics, image, index, item.FrameIndex, rect, opacity);
             if (!tint.HasValue && inputs[index].Background.HasValue)
                 using (var fill = new SolidBrush(Color.FromArgb((int)(255 * opacity), inputs[index].Background.Value))) graphics.FillRectangle(fill, rect);
             PaintImage(graphics, image, rect, opacity, tint);
         }
 
-        private void DrawGlow(Graphics graphics, Image image, int item, int frame, RectangleF rect)
+        private float GlowReach() { return (Math.Min(settings.GlowRadius, 1920) + 8) * settings.Height / 1080f; }
+
+        private void DrawGlow(Graphics graphics, Image image, int item, int frame, RectangleF rect, float opacity)
         {
-            if (glowBitmap == null || glowItem != item || glowFrame != frame)
+            if (opacity <= 0) return;
+            double referenceScale = 1080.0 / settings.Height;
+            int width = Math.Max(1, (int)Math.Round(rect.Width * referenceScale));
+            int height = Math.Max(1, (int)Math.Round(rect.Height * referenceScale));
+            var key = Tuple.Create(item, width, height);
+            Tuple<int, Bitmap, int> stamp;
+            if (!glowStamps.TryGetValue(key, out stamp) || stamp.Item1 != frame)
             {
-                double referenceScale = 1080.0 / settings.Height;
-                var next = ReelGlow.Make(image, Math.Max(1, (int)Math.Round(rect.Width * referenceScale)),
-                    Math.Max(1, (int)Math.Round(rect.Height * referenceScale)),
-                    settings.GlowRadius, settings.GlowIntensity, settings.GlowColor, settings.GlowStyle,
-                    1920, out glowMargin);
-                if (glowBitmap != null) glowBitmap.Dispose();
-                glowBitmap = next;
-                glowItem = item;
-                glowFrame = frame;
+                int margin;
+                var bitmap = ReelGlow.Make(image, width, height, settings.GlowRadius, settings.GlowIntensity,
+                    settings.GlowColor, settings.GlowStyle, 1920, out margin);
+                if (stamp != null) stamp.Item2.Dispose();
+                else if (glowStamps.Count == 24) ClearGlowStamps();
+                glowStamps[key] = stamp = Tuple.Create(frame, bitmap, margin);
             }
-            float outputMargin = glowMargin * settings.Height / 1080f;
+            float outputMargin = stamp.Item3 / (float)referenceScale;
             var halo = RectangleF.Inflate(rect, outputMargin, outputMargin);
+            var interpolation = graphics.InterpolationMode;
             graphics.InterpolationMode = InterpolationMode.HighQualityBilinear;
-            graphics.DrawImage(glowBitmap, halo);
-            graphics.InterpolationMode = InterpolationMode.NearestNeighbor;
+            PaintImage(graphics, stamp.Item2, halo, opacity);
+            graphics.InterpolationMode = interpolation;
+        }
+
+        private void ClearGlowStamps()
+        {
+            foreach (var stamp in glowStamps.Values) stamp.Item2.Dispose();
+            glowStamps.Clear();
         }
 
         public static int FrameEdge(int opening) { return Math.Max(4, opening / 16); }
@@ -5059,7 +6070,8 @@ namespace AnimationTools
 
         public void Dispose()
         {
-            if (glowBitmap != null) glowBitmap.Dispose();
+            ClearGlowStamps();
+            if (placeholderGlowSource != null) placeholderGlowSource.Dispose();
             foreach (var item in items) item.Dispose();
             if (background != null) background.Dispose();
             if (overlay != null) overlay.Dispose();
@@ -5073,6 +6085,14 @@ namespace AnimationTools
     {
         public readonly string Name;
         public readonly int Default, Minimum, Maximum, InputMin, InputMax;
+        public readonly string[] Labels;
+
+        public ReelFilterControl(string name, params string[] labels)
+            : this(name, 0, 0, labels.Length - 1, labels.Length - 1)
+        {
+            Labels = labels;
+        }
+
         public ReelFilterControl(string name, int defaults = 100, int minimum = 0, int maximum = 200, int inputMax = 0, int? inputMin = null)
         {
             Name = name;
@@ -5210,6 +6230,34 @@ namespace AnimationTools
                 value *= 0x846ca68bu;
                 return value ^ (value >> 16);
             }
+            float foilpattern(int pattern, float u, float v) {
+                float x = u - .5f, y = v - .5f;
+                if (pattern == 1) return sqrt(x*x + y*y) * 2.4f;
+                if (pattern == 2) return .55f * (sin(u*15) + cos(v*16));
+                if (pattern == 3) return (atan2(y, x) + 3.14159265f) / 6.28318531f;
+                if (pattern == 4) return u + .5f * sin(v*10 + sin(u*12));
+                return u + v*.73f;
+            }
+
+            int glasspixel(int4 base, int seed, uint random, float coverage) {
+                if (coverage <= 0) return 0;
+                float3 bgr = convert_float3(base.xyz) / 255;
+                float hi = fmax(bgr.x, fmax(bgr.y, bgr.z)), lo = fmin(bgr.x, fmin(bgr.y, bgr.z));
+                float range = hi - lo, light = luma(base) / 255.0f;
+                int mode = seed & 7, selected;
+                if (mode == 0) {
+                    if (range <= .02f) return 0;
+                    float hue = (hi == bgr.z ? (bgr.y - bgr.x) / range :
+                        hi == bgr.y ? 2 + (bgr.x - bgr.z) / range : 4 + (bgr.z - bgr.y) / range) / 6;
+                    if (hue < 0) hue++;
+                    int pick = (seed >> 3) & 7;
+                    float center = pick == 0 ? .55f : pick == 1 ? .33f : pick == 2 ? .035f : pick == 3 ? .83f : .16f;
+                    float distance = fabs(hue - center);
+                    selected = fmin(distance, 1 - distance) <= .025f + .475f * (seed >> 6) / 100;
+                } else selected = mode == 1 ? light > .52f : mode == 2 ? light < .40f : mode == 3 ? range > .32f : 1;
+                return selected && (coverage >= 1 || (random & 65535) < coverage * 65536);
+            }
+
             __kernel void spatial(__global const uchar4 *src, __global uchar4 *dst, int w, int h, int op,
                 int a, int b, int c, int mix, float first, float second, float third, float zoom, int seed) {
                 int i = get_global_id(0);
@@ -5309,6 +6357,96 @@ namespace AnimationTools
                         colors = ((base.xyz * b + 127) / 255) * paper / b;
                     }
                     output.xyz = mix3(base.xyz, colors, mix);
+                } else if (op >= 13 && op <= 17) {
+                    float u = (x + .5f) / w, v = (y + .5f) / h, phase = zoom;
+                    if (op == 14 || op == 15) {
+                        float sx, sy;
+                        if (op == 14) {
+                            float dx = (u - .5f) * w / h, dy = v - .5f;
+                            float angle = atan2(dy, dx) / first + phase;
+                            float fold = angle - floor(angle);
+                            angle = fmin(fold, 1 - fold) * first + .22f;
+                            float radius = sqrt(dx * dx + dy * dy) / second;
+                            sx = .5f + cos(angle) * radius * h / w;
+                            sy = .5f + sin(angle) * radius;
+                        } else {
+                            sx = u + second * sin(v * first + phase + .8f * sin(u * first * .61f)) * h / w;
+                            sy = v + second * .7f * sin(u * first - phase + .7f * cos(v * first * .52f));
+                        }
+                        int4 origin = convert_int4(src[srcindex((int)(sx * w), (int)(sy * h), w, h)]);
+                        int shine = op == 15 ? (int)(pown(.5f + .5f * sin((sx + sy) * first + phase), 4) * third * luma(origin) * .46f) : 0;
+                        output.xyz = mix3(base.xyz, origin.xyz + shine, mix);
+                        output.w = (base.w * (256 - mix) + origin.w * mix + 128) >> 8;
+                    } else if (base.w != 0) {
+                        int signal = luma(base);
+                        int3 colors;
+                        if (op == 13) {
+                            int edge = abs(luma(convert_int4(src[srcindex(x+a,y,w,h)])) - luma(convert_int4(src[srcindex(x-a,y,w,h)]))) +
+                                       abs(luma(convert_int4(src[srcindex(x,y+a,w,h)])) - luma(convert_int4(src[srcindex(x,y-a,w,h)])));
+                            float ink = fmin(1.0f, edge * first / 180);
+                            float grid = x % c < a || y % c < a ? 27 * second : 0;
+                            colors = convert_int3((float3)(32 + signal * .36f + ink * 172 + grid,
+                                13 + base.y * third * .32f + ink * 205 + grid,
+                                5 + base.z * third * .42f + ink * 136 + grid * .47f));
+                        } else if (op == 16) {
+                            float band = u - (.39f + .47f * cos(phase)) + .23f * (v - .5f);
+                            float leak = fmax(0.0f, 1 - fabs(band) / second);
+                            float flare = first * leak * leak;
+                            int grain = ((int)(noisehash((uint)i ^ (uint)seed) % 31) - 15) * b / 15;
+                            colors = convert_int3(convert_float3(base.xyz) +
+                                convert_float3(255 - base.xyz) * flare * (float3)(.22f, .58f, 1.0f)) + grain;
+                        } else {
+                            float pattern = foilpattern(a, u, v);
+                            float angle = (pattern + signal / 765.0f) * second + phase;
+                            float specular = pown(.5f + .5f * sin(6 * pattern - phase), 6) * third;
+                            float3 tint = signal * (.58f + .45f * cos(angle + (float3)(0, 2.0944f, 4.1888f)));
+                            float3 original = convert_float3(base.xyz);
+                            colors = convert_int3(original + (tint - original) * first + (65 + signal * .38f) * specular);
+                        }
+                        output.xyz = mix3(base.xyz, colors, mix);
+                    }
+                } else if (op >= 18 && op <= 20) {
+                    float size = (float)min(w,h) / c;
+                    float gx = (x+.5f)/size, gy = (y+.5f)/size;
+                    if (b == 1) gx += ((int)gy & 1) * .5f;
+                    int cx = (int)floor(gx), cy = (int)floor(gy);
+                    uint random = noisehash((uint)cx * 73856093u ^ (uint)cy * 19349663u);
+                    if (op != 20 || glasspixel(base, seed, random, zoom)) {
+                        float u = gx - cx - .5f, v = gy - cy - .5f;
+                        if (a == 0) {
+                            const float hh = 1.7320508f;
+                            float hx = gx-floor(gx+.5f), hy = gy-hh*floor(gy/hh+.5f);
+                            float ox = gx-.5f-floor(gx), oy = gy-hh*(.5f+floor(gy/hh));
+                            int offset = ox*ox+oy*oy < hx*hx+hy*hy;
+                            u = offset ? ox : hx; v = offset ? oy : hy;
+                        }
+                        if (b == 2) { u += ((random & 255) / 255.0f - .5f)*.33f;
+                            v += (((random >> 8) & 255) / 255.0f - .5f)*.33f; }
+                        float spin = b == 3 ? atan2(y-h*.5f,x-w*.5f) : 0;
+                        float faces = a == 0 ? 6 : a == 1 ? 4 : a == 2 ? 3 : 3 + random % 5;
+                        float slice = 6.28318531f / faces;
+                        float side = floor((atan2(v,u) + spin) / slice + .5f) * slice - spin;
+                        float nx = cos(side), ny = sin(side);
+                        float bevel = clamp((u*nx + v*ny - .23f)*4.2f, 0.0f, 1.0f);
+                        float depth = .65f;
+                        if (op == 20) {
+                            int hi = max(base.x,max(base.y,base.z)), lo = min(base.x,min(base.y,base.z));
+                            depth = .22f + .52f*luma(base)/255 + .26f*(hi-lo)/255;
+                        }
+                        float shift = size*first*depth;
+                        float dx = op == 19 ? -u*1.75f + nx*.9f : nx*(.22f+.65f*bevel)-.38f*u;
+                        float dy = op == 19 ? -v*1.75f + ny*.9f : ny*(.22f+.65f*bevel)-.38f*v;
+                        int4 origin = convert_int4(src[srcindex((int)(x+shift*dx),(int)(y+shift*dy),w,h)]);
+                        uchar4 blue = src[srcindex((int)(x+shift*(dx-nx*.21f)),(int)(y+shift*(dy-ny*.21f)),w,h)];
+                        uchar4 red = src[srcindex((int)(x+shift*(dx+nx*.21f)),(int)(y+shift*(dy+ny*.21f)),w,h)];
+                        float intensity = .5f+.5f*(nx*cos(third)+ny*sin(third));
+                        int flare = (int)(second*(bevel*68*intensity+32*pown(intensity,4)));
+                        int shade = (int)(second*bevel*(1-intensity)*42);
+                        int3 tones = (int3)((blue.w ? blue.x : origin.x) + flare - shade/2,
+                            origin.y + flare*4/5 - shade, (red.w ? red.z : origin.z) + flare*2/3 - shade);
+                        output.xyz = mix3(base.xyz, tones, mix);
+                        output.w = (base.w*(256-mix)+origin.w*mix+128) >> 8;
+                    }
                 } else {
                     float row = (float)y / h;
                     float jitter = .0013f * sin(row * 71) + .001f * sin(row * 263);
@@ -5566,15 +6704,38 @@ namespace AnimationTools
         private enum Effect
         {
             None, Crt, Vhs, HandheldLcd, AmberTerminal, ArcadeRgb, Synthwave, ComicPrint, Grayscale, Sepia, Pixelate,
-            HomeVideo, Oscilloscope, Refraction, Bloom, Glitch, LabOscilloscope, LaserShow, LedWall, BrightnessContrast
+            HomeVideo, Oscilloscope, Refraction, Bloom, Glitch, LabOscilloscope, LaserShow, LedWall, BrightnessContrast,
+            NeonBlueprint, PrismMirror, LiquidGlass, FilmBurn, HolographicFoil, ThroughCrystal, CrystalReflection, GlassInclusions
         }
 
         public static readonly string[] Choices =
         {
             "None", "CRT", "VHS", "Handheld LCD", "Amber terminal", "Arcade RGB", "Synthwave",
             "Comic print", "Grayscale", "Sepia", "Pixelate", "90s home video", "Oscilloscope", "Lens refraction", "Bloom", "Glitch",
-            "Laboratory oscilloscope", "Laser Show", "LED wall", "Brightness and contrast"
+            "Laboratory oscilloscope", "Laser Show", "LED wall", "Brightness and contrast",
+            "Neon blueprint", "Prism mirror", "Liquid glass", "Film burn", "Holographic foil",
+            "Through a crystal", "Crystal reflection", "Glass inclusions"
         };
+
+        private static ReelFilterControl[] CrystalControls(bool selective)
+        {
+            var controls = new List<ReelFilterControl>
+            {
+                new ReelFilterControl("Facet shape", "Hexagons", "Square bevels", "Triangles", "Broken shards"),
+                new ReelFilterControl("Facet arrangement", "Aligned", "Staggered", "Scattered", "Radial"),
+                new ReelFilterControl("Facets across short edge", 8, 2, 24, 128),
+                new ReelFilterControl("Refraction (%)", 100), new ReelFilterControl("Light intensity (%)", 72),
+                new ReelFilterControl("Light motion (%)", 48)
+            };
+            if (selective)
+                controls.AddRange(new[] {
+                    new ReelFilterControl("Glass selection", "Selected hue", "Highlights", "Shadows", "Saturated colors", "All colors (depth from color)"),
+                    new ReelFilterControl("Hue", "Blue / cyan", "Green", "Red / orange", "Magenta", "Yellow"),
+                    new ReelFilterControl("Hue spread (%)", 32, 0, 100),
+                    new ReelFilterControl("Coverage (%)", 100, 0, 100)
+                });
+            return controls.ToArray();
+        }
 
 
         private static readonly Dictionary<string, ReelFilterControl[]> Parameters = new Dictionary<string, ReelFilterControl[]>
@@ -5603,8 +6764,38 @@ namespace AnimationTools
                 new ReelFilterControl("Color cycling (%)", 35, 0, 100) } },
             { "LED wall", new[] { new ReelFilterControl("Pixel pitch"), new ReelFilterControl("Dot spread"),
                 new ReelFilterControl("Diffusion"), new ReelFilterControl("Brightness") } },
-            { "Brightness and contrast", new[] { new ReelFilterControl("Brightness (%)"), new ReelFilterControl("Contrast (%)") } }
+            { "Brightness and contrast", new[] { new ReelFilterControl("Brightness (%)"), new ReelFilterControl("Contrast (%)") } },
+            { "Neon blueprint", new[] { new ReelFilterControl("Outline intensity (%)", 100), new ReelFilterControl("Grid intensity (%)", 38),
+                new ReelFilterControl("Retain source color (%)", 28, 0, 100) } },
+            { "Prism mirror", new[] { new ReelFilterControl("Mirror segments", 6, 2, 24, 128),
+                new ReelFilterControl("Zoom (%)", 105, 50, 200, 400, 10), new ReelFilterControl("Rotation speed (%)", 55) } },
+            { "Liquid glass", new[] { new ReelFilterControl("Refraction depth (%)", 85), new ReelFilterControl("Ripples", 5, 1, 24, 80),
+                new ReelFilterControl("Motion speed (%)", 68), new ReelFilterControl("Caustic highlights (%)", 45) } },
+            { "Film burn", new[] { new ReelFilterControl("Light leak (%)", 95), new ReelFilterControl("Leak width (%)", 70),
+                new ReelFilterControl("Film grain (%)", 38), new ReelFilterControl("Motion speed (%)", 38) } },
+            { "Holographic foil", new[] { new ReelFilterControl("Foil color (%)", 85), new ReelFilterControl("Rainbow bands", 3, 1, 12, 64),
+                new ReelFilterControl("Sheen speed (%)", 45), new ReelFilterControl("Reflectivity (%)", 70),
+                new ReelFilterControl("Pattern", "Diagonal bands", "Radial rings", "Crosshatch", "Fan rays", "Oil slick") } },
+            { "Through a crystal", CrystalControls(false) },
+            { "Crystal reflection", CrystalControls(false) },
+            { "Glass inclusions", CrystalControls(true) }
         };
+
+        public static string Describe(string style)
+        {
+            switch (style)
+            {
+                case "Neon blueprint": return "Trace the image in bright cyan on a dark technical grid.";
+                case "Prism mirror": return "Fold the frame into rotating, mirrored kaleidoscope segments.";
+                case "Liquid glass": return "Bend the image through moving ripples and add bright caustic streaks.";
+                case "Film burn": return "Sweep warm light leaks and animated grain across the frame.";
+                case "Holographic foil": return "Sweep a patterned rainbow sheen over the image.";
+                case "Through a crystal": return "Refract the scene through a sheet of colored, beveled crystal facets.";
+                case "Crystal reflection": return "Reflect fragments of the scene across a moving field of polished facets.";
+                case "Glass inclusions": return "Use color or brightness to pick areas for embedded glass. Hue spread expands the selected color range; coverage controls how much is treated.";
+                default: return "";
+            }
+        }
 
         public static ReelFilterControl[] ControlsFor(string style)
         {
@@ -5615,7 +6806,10 @@ namespace AnimationTools
         public static bool NeedsScratch(string style)
         {
             return style == "CRT" || style == "VHS" || style == "90s home video" || style == "Oscilloscope" ||
-                style == "Lens refraction" || style == "Glitch" || style == "LED wall";
+                style == "Lens refraction" || style == "Glitch" || style == "LED wall" ||
+                style == "Neon blueprint" || style == "Prism mirror" || style == "Liquid glass" ||
+                style == "Film burn" || style == "Holographic foil" || style == "Through a crystal" ||
+                style == "Crystal reflection" || style == "Glass inclusions";
         }
 
         private readonly Effect effect;
@@ -5675,6 +6869,12 @@ namespace AnimationTools
 
         public void Compute(ReelCompute gpu, ReelFilterTime time)
         {
+            if (effect >= Effect.NeonBlueprint)
+            {
+                var fx = CreativeOptions(time);
+                gpu.Spatial(fx.Mode, fx.Count, fx.Level, fx.Pitch, mix, fx.First, fx.Second, fx.Third, fx.Phase, fx.Seed);
+                return;
+            }
             switch (effect)
             {
                 case Effect.BrightnessContrast:
@@ -5791,6 +6991,7 @@ namespace AnimationTools
         public void Apply(byte[] bgra, ReelFilterTime time)
         {
             if (mix == 0 || effect == Effect.None) return;
+            if (effect >= Effect.NeonBlueprint) { ApplyCreative(bgra, CreativeOptions(time)); return; }
             switch (effect)
             {
                 case Effect.Crt:
@@ -5834,6 +7035,238 @@ namespace AnimationTools
                     ApplyColors(bgra);
                     break;
             }
+        }
+
+        private struct CreativeParameters
+        {
+            public int Mode, Count, Level, Pitch, Seed;
+            public double First, Second, Third, Phase;
+        }
+
+        private CreativeParameters CreativeOptions(ReelFilterTime time)
+        {
+            var fx = new CreativeParameters { Mode = 13 + (int)(effect - Effect.NeonBlueprint) };
+            switch (effect)
+            {
+                case Effect.NeonBlueprint:
+                    fx.Pitch = Math.Max(5, height / 15);
+                    fx.Count = Math.Max(1, height / 540);
+                    fx.First = Math.Min(8, Factor(0) * (1 + push));
+                    fx.Second = Math.Min(2, Factor(1));
+                    fx.Third = Factor(2);
+                    break;
+                case Effect.PrismMirror:
+                    fx.First = 2 * Math.PI / parameters[0];
+                    fx.Second = Factor(1);
+                    fx.Phase = Factor(2) == 0 ? 0 : time.Sweep(Math.Min(5, .26 * Factor(2)));
+                    break;
+                case Effect.LiquidGlass:
+                    fx.First = 2 * Math.PI * parameters[1];
+                    fx.Second = Math.Min(.24, .019 * Factor(0) * (1 + push));
+                    fx.Third = Math.Min(2, Factor(3));
+                    fx.Phase = Factor(2) == 0 ? 0 : 2 * Math.PI * time.Sweep(Math.Min(8, .37 * Factor(2)));
+                    break;
+                case Effect.FilmBurn:
+                    fx.First = Math.Min(3, Factor(0) * (1 + push));
+                    fx.Second = Math.Max(.01, Math.Min(1, .48 * Factor(1)));
+                    fx.Level = (int)Math.Min(90, 22 * Factor(2));
+                    fx.Phase = Factor(3) == 0 ? 0 : 2 * Math.PI * time.Sweep(Math.Min(6, .32 * Factor(3)));
+                    fx.Seed = (int)(time.Frame % Int32.MaxValue);
+                    break;
+                case Effect.HolographicFoil:
+                    fx.First = Math.Min(1, Factor(0));
+                    fx.Second = 2 * Math.PI * parameters[1];
+                    fx.Third = Math.Min(2, Factor(3) * (1 + push));
+                    fx.Phase = Factor(2) == 0 ? 0 : 2 * Math.PI * time.Sweep(Math.Min(8, .28 * Factor(2)));
+                    fx.Count = parameters[4];
+                    break;
+                case Effect.ThroughCrystal:
+                case Effect.CrystalReflection:
+                case Effect.GlassInclusions:
+                    fx.Count = parameters[0]; fx.Level = parameters[1]; fx.Pitch = parameters[2];
+                    fx.First = Math.Min(3, Factor(3) * (1 + push));
+                    fx.Second = Math.Min(3, Factor(4));
+                    fx.Third = Factor(5) == 0 ? 0 : 2 * Math.PI * time.Sweep(Math.Min(8, .34 * Factor(5)));
+                    fx.Phase = effect == Effect.GlassInclusions ? Factor(9) : 1;
+                    // Store the three selection controls in disjoint fields for the OpenCL dispatch.
+                    if (effect == Effect.GlassInclusions) fx.Seed = parameters[6] | (parameters[7] << 3) | (parameters[8] << 6);
+                    break;
+            }
+            return fx;
+        }
+
+        private void ApplyCreative(byte[] pixels, CreativeParameters fx)
+        {
+            Buffer.BlockCopy(pixels, 0, source, 0, pixels.Length);
+            double burnCenter = .39 + .47 * Math.Cos(fx.Phase);
+            Action<int> row = y =>
+            {
+                double v = (y + .5) / height;
+                for (int x = 0; x < width; x++)
+                {
+                    int dst = (y * width + x) * 4;
+                    int alpha = source[dst + 3];
+                    double u = (x + .5) / width;
+                    if (fx.Mode >= 18)
+                    {
+                        ApplyCrystal(pixels, dst, x, y, fx);
+                        continue;
+                    }
+                    if (fx.Mode == 14 || fx.Mode == 15)
+                    {
+                        double sx, sy;
+                        if (fx.Mode == 14)
+                        {
+                            double dx = (u - .5) * width / height, dy = v - .5;
+                            double angle = Math.Atan2(dy, dx) / fx.First + fx.Phase;
+                            double fold = angle - Math.Floor(angle);
+                            angle = Math.Min(fold, 1 - fold) * fx.First + .22;
+                            double radius = Math.Sqrt(dx * dx + dy * dy) / fx.Second;
+                            sx = .5 + Math.Cos(angle) * radius * height / width;
+                            sy = .5 + Math.Sin(angle) * radius;
+                        }
+                        else
+                        {
+                            sx = u + fx.Second * Math.Sin(v * fx.First + fx.Phase + .8 * Math.Sin(u * fx.First * .61)) * height / width;
+                            sy = v + fx.Second * .7 * Math.Sin(u * fx.First - fx.Phase + .7 * Math.Cos(v * fx.First * .52));
+                        }
+                        int src = Pixel((int)(sx * width), (int)(sy * height));
+                        int shine = fx.Mode == 15 ? (int)(Math.Pow(.5 + .5 * Math.Sin((sx + sy) * fx.First + fx.Phase), 4) *
+                            fx.Third * Luma(source, src) * .46) : 0;
+                        for (int channel = 0; channel < 3; channel++)
+                            pixels[dst + channel] = Blend(source[dst + channel], source[src + channel] + shine);
+                        pixels[dst + 3] = Blend(alpha, source[src + 3]);
+                        continue;
+                    }
+                    if (alpha == 0) continue;
+                    int luma = Luma(source, dst);
+                    if (fx.Mode == 13)
+                    {
+                        int edge = Math.Abs(Luma(source, Pixel(x + fx.Count, y)) - Luma(source, Pixel(x - fx.Count, y))) +
+                                   Math.Abs(Luma(source, Pixel(x, y + fx.Count)) - Luma(source, Pixel(x, y - fx.Count)));
+                        double ink = Math.Min(1, edge * fx.First / 180);
+                        double grid = x % fx.Pitch < fx.Count || y % fx.Pitch < fx.Count ? 27 * fx.Second : 0;
+                        pixels[dst] = Blend(source[dst], (int)(32 + luma * .36 + ink * 172 + grid));
+                        pixels[dst + 1] = Blend(source[dst + 1], (int)(13 + source[dst + 1] * fx.Third * .32 + ink * 205 + grid));
+                        pixels[dst + 2] = Blend(source[dst + 2], (int)(5 + source[dst + 2] * fx.Third * .42 + ink * 136 + grid * .47));
+                    }
+                    else if (fx.Mode == 16)
+                    {
+                        double band = u - burnCenter + .23 * (v - .5);
+                        double leak = Math.Max(0, 1 - Math.Abs(band) / fx.Second);
+                        double flare = fx.First * leak * leak;
+                        int noise = ((int)(MixBits((uint)(dst / 4) ^ (uint)fx.Seed) % 31) - 15) * fx.Level / 15;
+                        pixels[dst] = Blend(source[dst], (int)(source[dst] + (255 - source[dst]) * flare * .22) + noise);
+                        pixels[dst + 1] = Blend(source[dst + 1], (int)(source[dst + 1] + (255 - source[dst + 1]) * flare * .58) + noise);
+                        pixels[dst + 2] = Blend(source[dst + 2], (int)(source[dst + 2] + (255 - source[dst + 2]) * flare) + noise);
+                    }
+                    else
+                    {
+                        double pattern = FoilPattern(fx.Count, u, v);
+                        double angle = (pattern + luma / 765.0) * fx.Second + fx.Phase;
+                        double specular = Math.Pow(.5 + .5 * Math.Sin(6 * pattern - fx.Phase), 6) * fx.Third;
+                        for (int channel = 0; channel < 3; channel++)
+                        {
+                            double original = source[dst + channel];
+                            double tint = luma * (.58 + .45 * Math.Cos(angle + channel * 2.0944));
+                            pixels[dst + channel] = Blend((int)original, (int)(original + (tint - original) * fx.First +
+                                (65 + luma * .38) * specular));
+                        }
+                    }
+                }
+            };
+            if ((long)width * height >= 120000) Parallel.For(0, height, row);
+            else for (int y = 0; y < height; y++) row(y);
+        }
+
+        private static double FoilPattern(int pattern, double u, double v)
+        {
+            double x = u - .5, y = v - .5;
+            switch (pattern)
+            {
+                case 1: return Math.Sqrt(x * x + y * y) * 2.4;
+                case 2: return .55 * (Math.Sin(u * 15) + Math.Cos(v * 16));
+                case 3: return (Math.Atan2(y, x) + Math.PI) / (2 * Math.PI);
+                case 4: return u + .5 * Math.Sin(v * 10 + Math.Sin(u * 12));
+                default: return u + v * .73;
+            }
+        }
+
+        private bool GlassPixel(int index, int cellX, int cellY, CreativeParameters fx)
+        {
+            if (fx.Phase <= 0) return false;
+            double b = source[index] / 255.0, g = source[index + 1] / 255.0, r = source[index + 2] / 255.0;
+            double high = Math.Max(r, Math.Max(g, b)), low = Math.Min(r, Math.Min(g, b));
+            double range = high - low, light = Luma(source, index) / 255.0;
+            int mode = fx.Seed & 7;
+            bool selected;
+            if (mode == 0)
+            {
+                double hue = range <= .02 ? -1 : (high == r ? (g - b) / range : high == g ? 2 + (b - r) / range : 4 + (r - g) / range) / 6;
+                if (range <= .02) return false;
+                if (hue < 0) hue++;
+                int pick = (fx.Seed >> 3) & 7;
+                double center = pick == 0 ? .55 : pick == 1 ? .33 : pick == 2 ? .035 : pick == 3 ? .83 : .16;
+                double distance = Math.Abs(hue - center);
+                selected = Math.Min(distance, 1 - distance) <= .025 + .475 * (fx.Seed >> 6) / 100;
+            }
+            else selected = mode == 1 ? light > .52 : mode == 2 ? light < .40 : mode == 3 ? range > .32 : true;
+            if (!selected || fx.Phase >= 1) return selected;
+            return (MixBits(unchecked((uint)(cellX * 73856093 ^ cellY * 19349663))) & 65535) < fx.Phase * 65536;
+        }
+
+        private void ApplyCrystal(byte[] pixels, int dst, int x, int y, CreativeParameters fx)
+        {
+            double shortEdge = Math.Min(width, height);
+            double size = shortEdge / fx.Pitch;
+            double gx = (x + .5) / size, gy = (y + .5) / size;
+            if (fx.Level == 1) gx += ((int)gy & 1) * .5;
+            int cellX = (int)Math.Floor(gx), cellY = (int)Math.Floor(gy);
+            if (fx.Mode == 20 && !GlassPixel(dst, cellX, cellY, fx)) return;
+            uint random = MixBits(unchecked((uint)(cellX * 73856093 ^ cellY * 19349663)));
+            double u = gx - cellX - .5, v = gy - cellY - .5;
+            if (fx.Count == 0)
+            {
+                const double hexHeight = 1.73205080757;
+                double hx = gx - Math.Floor(gx + .5), hy = gy - hexHeight * Math.Floor(gy / hexHeight + .5);
+                double ox = gx - .5 - Math.Floor(gx), oy = gy - hexHeight * (.5 + Math.Floor(gy / hexHeight));
+                bool offset = ox * ox + oy * oy < hx * hx + hy * hy;
+                u = offset ? ox : hx; v = offset ? oy : hy;
+            }
+            if (fx.Level == 2)
+            {
+                u += ((random & 255) / 255.0 - .5) * .33;
+                v += (((random >> 8) & 255) / 255.0 - .5) * .33;
+            }
+            double spin = fx.Level == 3 ? Math.Atan2(y - height * .5, x - width * .5) : 0;
+            double angle = Math.Atan2(v, u) + spin;
+            double faces = fx.Count == 0 ? 6 : fx.Count == 1 ? 4 : fx.Count == 2 ? 3 : 3 + random % 5;
+            double slice = 2 * Math.PI / faces;
+            double side = Math.Floor(angle / slice + .5) * slice - spin;
+            double nx = Math.Cos(side), ny = Math.Sin(side);
+            double bevel = Math.Max(0, Math.Min(1, (u * nx + v * ny - .23) * 4.2));
+            double depth = .65;
+            if (fx.Mode == 20)
+            {
+                int max = Math.Max(source[dst], Math.Max(source[dst + 1], source[dst + 2]));
+                int min = Math.Min(source[dst], Math.Min(source[dst + 1], source[dst + 2]));
+                depth = .22 + .52 * Luma(source, dst) / 255.0 + .26 * (max - min) / 255.0;
+            }
+            double shift = size * fx.First * depth;
+            double dx = fx.Mode == 19 ? -u * 1.75 + nx * .9 : nx * (.22 + .65 * bevel) - .38 * u;
+            double dy = fx.Mode == 19 ? -v * 1.75 + ny * .9 : ny * (.22 + .65 * bevel) - .38 * v;
+            int sample = Pixel((int)(x + shift * dx), (int)(y + shift * dy));
+            int blue = Pixel((int)(x + shift * (dx - nx * .21)), (int)(y + shift * (dy - ny * .21)));
+            int red = Pixel((int)(x + shift * (dx + nx * .21)), (int)(y + shift * (dy + ny * .21)));
+            double intensity = .5 + .5 * (nx * Math.Cos(fx.Third) + ny * Math.Sin(fx.Third));
+            int flare = (int)(fx.Second * (bevel * 68 * intensity + 32 * intensity * intensity * intensity * intensity));
+            int shade = (int)(fx.Second * bevel * (1 - intensity) * 42);
+            int blueValue = source[blue + 3] == 0 ? source[sample] : source[blue];
+            int redValue = source[red + 3] == 0 ? source[sample + 2] : source[red + 2];
+            pixels[dst] = Blend(source[dst], blueValue + flare - shade / 2);
+            pixels[dst + 1] = Blend(source[dst + 1], source[sample + 1] + flare * 4 / 5 - shade);
+            pixels[dst + 2] = Blend(source[dst + 2], redValue + flare * 2 / 3 - shade);
+            pixels[dst + 3] = Blend(source[dst + 3], source[sample + 3]);
         }
 
         private void ApplyCrt(byte[] bgra, ReelFilterTime time)
@@ -6993,26 +8426,116 @@ namespace AnimationTools
             MinimumSize = new Size(540, 420);
             ClientSize = new Size(880, 610);
             Padding = new Padding(12);
-            var top = new FlowLayoutPanel { Dock = DockStyle.Top, Height = dual ? 52 : 29, WrapContents = true };
+            var top = new FlowLayoutPanel { Dock = DockStyle.Top, Height = dual ? 91 : 54, WrapContents = true };
             top.Controls.Add(new Label {
                 Text = "Drag the labeled handles. Turn rotates the strip. Size adjusts its height.",
                 AutoSize = true, Margin = new Padding(4, 6, 8, 4)
             });
             if (dual)
             {
+                var separate = new CheckBox { Text = "Move Main images independently", Checked = layout.SeparateMains, AutoSize = true };
+                separate.CheckedChanged += (sender, e) =>
+                {
+                    if (separate.Checked && !layout.UpperMainX.HasValue)
+                    { layout.UpperMainX = 100-layout.MainX; layout.UpperMainY = 100-layout.MainY; }
+                    layout.SeparateMains = separate.Checked;
+                    canvas.Invalidate();
+                };
+                top.Controls.Add(separate);
                 var linked = new CheckBox { Text = "Link strip positions and angles", Checked = layout.LinkStrips, AutoSize = true };
                 var frames = new CheckBox { Text = "Link frame offsets", Checked = layout.LinkFrames, AutoSize = true };
                 linked.CheckedChanged += (sender, e) => { layout.LinkStrips = linked.Checked; };
                 frames.CheckedChanged += (sender, e) => { layout.LinkFrames = frames.Checked; };
                 top.Controls.Add(linked); top.Controls.Add(frames);
             }
+            var lowerBehind = new CheckBox { Text = dual ? "Lower frame behind strip" : "Frame behind strip", Checked = layout.Lower.FrameBehind, AutoSize = true };
+            CheckBox upperBehind = null;
+            var frameDepth = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0) };
+            frameDepth.Controls.Add(lowerBehind);
+            if (dual)
+            {
+                upperBehind = new CheckBox { Text = "Upper frame behind strip", Checked = layout.Upper.FrameBehind, AutoSize = true };
+                frameDepth.Controls.Add(upperBehind);
+                top.SetFlowBreak(top.Controls[top.Controls.Count - 1], true);
+            }
+            else top.SetFlowBreak(top.Controls[0], true);
+            top.Controls.Add(frameDepth);
             canvas = new ReelCanvas { Dock = DockStyle.Fill, Aspect = (double)options.Width / options.Height };
             var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft, Height = 36 };
             var apply = new Button { Text = "Apply", DialogResult = DialogResult.OK };
             var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel };
-            footer.Controls.AddRange(new Control[] { apply, cancel });
+            var resetLayout = new Button { Text = "Reset layout", AutoSize = true };
+            resetLayout.Click += (sender, e) =>
+            {
+                options.Production.Layout = null;
+                var defaults = ReelLayout.For(options);
+                layout.Lower.X = defaults.Lower.X; layout.Lower.Y = defaults.Lower.Y;
+                layout.Lower.Angle = defaults.Lower.Angle; layout.Lower.Height = defaults.Lower.Height; layout.Lower.FrameOffset = 0;
+                layout.Upper.X = defaults.Upper.X; layout.Upper.Y = defaults.Upper.Y;
+                layout.Upper.Angle = defaults.Upper.Angle; layout.Upper.Height = defaults.Upper.Height; layout.Upper.FrameOffset = 0;
+                layout.MainX = defaults.MainX; layout.MainY = defaults.MainY; layout.MainHeight = defaults.MainHeight;
+                layout.UpperMainHeight = layout.MainAngle = layout.UpperMainAngle = 0;
+                layout.UpperMainX = 100-defaults.MainX; layout.UpperMainY = 100-defaults.MainY;
+                options.Production.Layout = layout;
+                canvas.Invalidate();
+            };
+            footer.Controls.AddRange(new Control[] { apply, cancel, resetLayout });
             AcceptButton = apply; CancelButton = cancel;
-            Controls.Add(canvas); Controls.Add(top); Controls.Add(footer);
+            var order = new ListBox { Dock = DockStyle.Fill, AccessibleName = "Layer order" };
+            var ordering = new Panel { Dock = DockStyle.Right, Width = 165, Padding = new Padding(6) };
+            var orderLabel = new Label { Text = "Layers (front to back)", Dock = DockStyle.Top, Height = 23 };
+            var layerButtons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 62 };
+            var up = new Button { Text = "Bring forward", AutoSize = true };
+            var down = new Button { Text = "Send back", AutoSize = true };
+            layerButtons.Controls.AddRange(new Control[] { up, down });
+            ordering.Controls.Add(order); ordering.Controls.Add(orderLabel); ordering.Controls.Add(layerButtons);
+            string lowerStrip = dual ? "Lower Strip" : wall ? "Wall" : "Strip";
+            string lowerFrame = dual ? "Lower Frame" : "Frame";
+            bool syncing = false;
+            Action<string> refreshOrder = selected =>
+            {
+                var ordered = layout.OrderedLayers(options.Production.Template);
+                order.Items.Clear();
+                order.Items.AddRange(ordered.Reverse().ToArray());
+                order.SelectedItem = selected;
+                syncing = true;
+                try
+                {
+                    lowerBehind.Checked = Array.IndexOf(ordered,lowerFrame) < Array.IndexOf(ordered,lowerStrip);
+                    if (upperBehind != null)
+                        upperBehind.Checked = Array.IndexOf(ordered,"Upper Frame") < Array.IndexOf(ordered,"Upper Strip");
+                }
+                finally { syncing = false; }
+                canvas.Invalidate();
+            };
+            Action<string,string,bool> setDepth = (frameLayer, stripLayer, behind) =>
+            {
+                if (syncing) return;
+                var layers = layout.OrderedLayers(options.Production.Template).ToList();
+                layers.Remove(frameLayer);
+                layers.Insert(layers.IndexOf(stripLayer) + (behind ? 0 : 1), frameLayer);
+                layout.LayerOrder = layers.ToArray();
+                refreshOrder(frameLayer);
+            };
+            lowerBehind.CheckedChanged += (sender, e) =>
+            { if (!syncing) { layout.Lower.FrameBehind = lowerBehind.Checked; setDepth(lowerFrame,lowerStrip,lowerBehind.Checked); } };
+            if (upperBehind != null)
+                upperBehind.CheckedChanged += (sender, e) =>
+                { if (!syncing) { layout.Upper.FrameBehind = upperBehind.Checked; setDepth("Upper Frame","Upper Strip",upperBehind.Checked); } };
+            Action<int> move = delta =>
+            {
+                int index = order.SelectedIndex;
+                if (index < 0 || index+delta < 0 || index+delta >= order.Items.Count) return;
+                var layers = order.Items.Cast<string>().ToList();
+                string selected = layers[index];
+                layers.RemoveAt(index); layers.Insert(index+delta, selected);
+                layout.LayerOrder = layers.AsEnumerable().Reverse().ToArray();
+                refreshOrder(selected);
+            };
+            up.Click += (sender, e) => move(-1);
+            down.Click += (sender, e) => move(1);
+            refreshOrder(null);
+            Controls.Add(canvas); Controls.Add(ordering); Controls.Add(top); Controls.Add(footer);
             canvas.Paint += (sender, e) => PaintLayout(e.Graphics);
             canvas.MouseDown += (sender, e) =>
             {
@@ -7052,14 +8575,14 @@ namespace AnimationTools
             float extent = canvas.Plot.Width * .7f;
             float half = canvas.Plot.Height * strip.Height / 200;
             g.DrawLine(Pens.AliceBlue, Offset(center, -extent, 0, strip.Angle), Offset(center, extent, 0, strip.Angle));
-            grips.Add(new LayoutGrip { Position = Offset(center, -extent * .27f, 0, strip.Angle), Text = wall ? "Wall" : "Strip", Part = 0, Upper = upper });
+            grips.Add(new LayoutGrip { Position = wall ? center : Offset(center, -extent * .27f, 0, strip.Angle),
+                Text = wall ? "Move wall" : "Strip", Part = 0, Upper = upper });
             grips.Add(new LayoutGrip { Position = Offset(center, -extent * .14f, half, strip.Angle), Text = "Size", Part = 1, Upper = upper });
             grips.Add(new LayoutGrip { Position = Offset(center, extent * .29f, 0, strip.Angle), Text = "Turn", Part = 2, Upper = upper });
             if (!wall)
                 grips.Add(new LayoutGrip { Position = Offset(center, canvas.Plot.Width * strip.FrameOffset / 100, 0, strip.Angle),
                     Text = "Frame", Part = 3, Upper = upper });
-            else
-                grips.Add(new LayoutGrip { Position = center, Text = "Frame", Part = 0, Upper = false });
+
         }
 
         private void PaintLayout(Graphics g)
@@ -7072,22 +8595,33 @@ namespace AnimationTools
             grips.Clear();
             AddStrip(layout.Lower, false, g);
             if (dual) AddStrip(layout.Upper, true, g);
-            grips.Add(new LayoutGrip { Position = PointAt(layout.MainX, layout.MainY), Text = "Main", Part = 4 });
-            if (dual)
-                grips.Add(new LayoutGrip { Position = PointAt(100 - layout.MainX, 100 - layout.MainY), Text = "Main", Part = 4, Upper = true });
+            AddMainGrips(false);
+            if (dual) AddMainGrips(true);
             foreach (var grip in grips)
             {
                 var bounds = GripRect(grip);
-                g.FillRectangle(grip.Part == 4 ? Brushes.DarkMagenta : Brushes.RoyalBlue, bounds);
+                g.FillRectangle(grip.Part >= 4 ? Brushes.DarkMagenta : Brushes.RoyalBlue, bounds);
                 TextRenderer.DrawText(g, grip.Text, Font, Rectangle.Round(bounds), Color.White,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
             }
             g.Restore(state);
         }
 
+        private void AddMainGrips(bool upper)
+        {
+            var center = PointAt(layout.MainPositionX(upper), layout.MainPositionY(upper));
+            float angle = upper ? layout.UpperMainAngle : layout.MainAngle;
+            float size = canvas.Plot.Height * (upper && layout.UpperMainHeight > 0 ? layout.UpperMainHeight : layout.MainHeight) / 200;
+            size = Math.Max(30, size);
+            grips.Add(new LayoutGrip { Position = center, Text = "Main", Part = 4, Upper = upper });
+            grips.Add(new LayoutGrip { Position = Offset(center, size, size, angle), Text = "Size", Part = 5, Upper = upper });
+            grips.Add(new LayoutGrip { Position = Offset(center, size, -size, angle), Text = "Turn", Part = 6, Upper = upper });
+        }
+
         private static RectangleF GripRect(LayoutGrip grip)
         {
-            return new RectangleF(grip.Position.X - 23, grip.Position.Y - 10, 46, 20);
+            float width = grip.Text == "Move wall" ? 65 : 46;
+            return new RectangleF(grip.Position.X - width / 2, grip.Position.Y - 10, width, 20);
         }
 
         private LayoutGrip At(Point position)
@@ -7101,11 +8635,38 @@ namespace AnimationTools
         {
             var plot = canvas.Plot;
             float dx = location.X - dragOrigin.X, dy = location.Y - dragOrigin.Y;
-            if (active.Part == 4)
+            if (active.Part >= 4)
             {
                 float sign = active.Upper ? -1 : 1;
-                layout.MainX = Clamp(start.MainX + sign * dx * 100 / plot.Width, 0, 100);
-                layout.MainY = Clamp(start.MainY + sign * dy * 100 / plot.Height, 0, 100);
+                var center = PointAt(start.MainPositionX(active.Upper), start.MainPositionY(active.Upper));
+                double first = Math.Atan2(dragOrigin.Y-center.Y, dragOrigin.X-center.X);
+                double next = Math.Atan2(location.Y-center.Y, location.X-center.X);
+                if (active.Part == 4)
+                {
+                    if (active.Upper && layout.SeparateMains)
+                    {
+                        layout.UpperMainX = Clamp(start.MainPositionX(true) + dx * 100 / plot.Width, -200, 300);
+                        layout.UpperMainY = Clamp(start.MainPositionY(true) + dy * 100 / plot.Height, -200, 300);
+                    }
+                    else
+                    {
+                        layout.MainX = Clamp(start.MainX + sign * dx * 100 / plot.Width, -200, 300);
+                        layout.MainY = Clamp(start.MainY + sign * dy * 100 / plot.Height, -200, 300);
+                    }
+                }
+                else if (active.Part == 5)
+                {
+                    if (dual && layout.UpperMainHeight == 0) layout.UpperMainHeight = start.MainHeight;
+                    float initial = active.Upper && start.UpperMainHeight > 0 ? start.UpperMainHeight : start.MainHeight;
+                    float size = Clamp(initial + (float)(dx*Math.Cos(first)+dy*Math.Sin(first))*200/plot.Height, 1, 200);
+                    if (active.Upper) layout.UpperMainHeight = size; else layout.MainHeight = size;
+                }
+                else
+                {
+                    float rotation = (float)((next-first)*180/Math.PI);
+                    if (active.Upper) layout.UpperMainAngle = (start.UpperMainAngle + rotation) % 360;
+                    else layout.MainAngle = (start.MainAngle + rotation) % 360;
+                }
                 canvas.Invalidate();
                 return;
             }
@@ -7120,11 +8681,11 @@ namespace AnimationTools
                     float x = dx * 100 / plot.Width, y = dy * 100 / plot.Height;
                     if (dual && layout.LinkStrips)
                     {
-                        x = Clamp(x, Math.Max(-previous.X, otherStart.X - 100), Math.Min(100 - previous.X, otherStart.X));
-                        y = Clamp(y, Math.Max(-previous.Y, otherStart.Y - 100), Math.Min(100 - previous.Y, otherStart.Y));
+                        x = Clamp(x, Math.Max(-200-previous.X, otherStart.X-300), Math.Min(300-previous.X, otherStart.X+200));
+                        y = Clamp(y, Math.Max(-200-previous.Y, otherStart.Y-300), Math.Min(300-previous.Y, otherStart.Y+200));
                         other.X = otherStart.X - x; other.Y = otherStart.Y - y;
                     }
-                    strip.X = Clamp(previous.X + x, 0, 100); strip.Y = Clamp(previous.Y + y, 0, 100);
+                    strip.X = Clamp(previous.X + x, -200, 300); strip.Y = Clamp(previous.Y + y, -200, 300);
                     break;
                 case 1:
                     float normal = (float)(dy * Math.Cos(theta) - dx * Math.Sin(theta));
@@ -7153,10 +8714,767 @@ namespace AnimationTools
         }
     }
 
+    internal sealed class ReelSceneDialog : Form
+    {
+        private readonly ReelSettings options;
+        private readonly ReelInput[] inputs;
+        private readonly List<ReelElement> elements;
+        private readonly ListBox layers = new ListBox { Dock = DockStyle.Fill };
+        private readonly Panel fields = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
+        private readonly ComboBox source = new ComboBox { Dock = DockStyle.Top, DropDownStyle = ComboBoxStyle.DropDownList };
+        private readonly ReelCanvas canvas;
+        private readonly CheckBox tiltMode, distortMode;
+        private int cornerIndex = -1;
+        private string[] fontNames;
+        private readonly List<Action> syncFields = new List<Action>();
+        private readonly Dictionary<string, Image> editorImages = new Dictionary<string, Image>(StringComparer.OrdinalIgnoreCase);
+        private Point origin;
+        private ReelElement drag, initial;
+        private string gesture;
+        private bool updating;
+        private ReelElement Selected { get { return layers.SelectedItem as ReelElement; } }
+        public bool SaveTemplate { get; private set; }
+        public ReelElement[] Result { get { return elements.Select(element => element.Copy()).ToArray(); } }
+
+        public ReelSceneDialog(ReelSettings options, ReelInput[] inputs)
+        {
+            this.options = options;
+            this.inputs = inputs;
+            elements = (ReelElement.CopyScene(options.Production.Scene) ?? new ReelElement[0]).ToList();
+            options.BackgroundMode = options.BackgroundMode == "Transparent" ? "Transparent" : "Color";
+            options.Production.GpuRendering = false;
+            options.EditorImages = editorImages;
+            Text = "Edit layout - " + ReelPlan.TemplateTitle(options.Production.Template);
+            ShowIcon = false;
+            StartPosition = FormStartPosition.CenterParent;
+            ClientSize = new Size(1110, 665);
+            MinimumSize = new Size(825, 490);
+            Padding = new Padding(9);
+
+            var addList = new ComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Add a layer" };
+            addList.Items.AddRange(new[] { "Add a layer...", "Moving strip", "Moving strip with main", "Image", "Jumping strip",
+                "Jumping grid", "Jumping list", "Moving strip with jumping frame", "Image carousel", "Color panel", "Caption", "Text" });
+            addList.SelectedIndex = 0;
+            addList.SelectedIndexChanged += (sender, e) =>
+            {
+                if (addList.SelectedIndex < 1) return;
+                AddLayer(addList.Text);
+                addList.SelectedIndex = 0;
+            };
+
+            var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+            var back = new Button { Text = "Send back", AutoSize = true };
+            var forward = new Button { Text = "Bring forward", AutoSize = true };
+            var remove = new Button { Text = "Remove", AutoSize = true };
+            actions.Controls.AddRange(new Control[] { forward, back, remove });
+            var inspector = new TableLayoutPanel { Dock = DockStyle.Right, Width = 350, ColumnCount = 1, RowCount = 5 };
+            inspector.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+            inspector.RowStyles.Add(new RowStyle(SizeType.Absolute, 33));
+            inspector.RowStyles.Add(new RowStyle(SizeType.Percent, 30));
+            inspector.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            inspector.RowStyles.Add(new RowStyle(SizeType.Percent, 70));
+            inspector.Controls.Add(new Label { Text = "Layers (front to back)", AutoSize = true }, 0, 0);
+            inspector.Controls.Add(addList, 0, 1);
+            inspector.Controls.Add(layers, 0, 2);
+            inspector.Controls.Add(actions, 0, 3);
+            var editor = new Panel { Dock = DockStyle.Fill };
+            editor.Controls.Add(fields);
+            editor.Controls.Add(source);
+            inspector.Controls.Add(editor, 0, 4);
+
+            foreach (string name in inputs.Select(input => Path.GetFileName(input.Path)).Distinct(StringComparer.OrdinalIgnoreCase))
+                source.Items.Add(name);
+            source.AccessibleName = "Input image";
+            source.SelectedIndexChanged += (sender, e) =>
+            {
+                if (updating || Selected == null || Selected.Kind != "Image") return;
+                Selected.ImageName = source.SelectedItem as string;
+                LoadImage(Selected.ImageName);
+                canvas.Invalidate();
+                layers.Refresh();
+            };
+            layers.FormattingEnabled = true;
+            layers.Format += (sender, e) =>
+            {
+                var layer = e.ListItem as ReelElement;
+                if (layer != null) e.Value = (elements.Count-elements.IndexOf(layer)) + ". " + layer;
+            };
+            layers.SelectedIndexChanged += (sender, e) => Inspect();
+            remove.Click += (sender, e) =>
+            {
+                var selected = Selected;
+                if (selected == null) return;
+                int at = elements.IndexOf(selected);
+                if (String.IsNullOrEmpty(selected.Group)) elements.RemoveAt(at);
+                else elements.RemoveAll(layer => layer.Group == selected.Group);
+                Reload(elements.Count == 0 ? null : elements[Math.Min(at, elements.Count-1)]);
+            };
+            back.Click += (sender, e) => MoveLayer(-1);
+            forward.Click += (sender, e) => MoveLayer(1);
+
+            canvas = new ReelCanvas { Dock = DockStyle.Fill, Aspect = (double)options.Width / options.Height, ShowVideoEdge = true };
+            canvas.Paint += (sender, e) => PaintScene(e.Graphics);
+            canvas.MouseDown += (sender, e) => BeginGesture(e);
+            canvas.MouseMove += (sender, e) => DragGesture(e.Location);
+            canvas.MouseUp += (sender, e) => { canvas.Capture = false; drag = null; };
+            canvas.MouseCaptureChanged += (sender, e) => { if (!canvas.Capture) drag = null; };
+
+            var strip = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 50, WrapContents = true };
+            strip.Controls.Add(new Label { AutoSize = true, Text =
+                "Drag a layer to move it. Use the square to resize and the circle to rotate." });
+            tiltMode = new CheckBox { Text = "Tilt", Appearance = Appearance.Button, AutoSize = true };
+            distortMode = new CheckBox { Text = "Distort corners", Appearance = Appearance.Button, AutoSize = true };
+            tiltMode.CheckedChanged += (sender, e) => { if (tiltMode.Checked) distortMode.Checked = false; canvas.Invalidate(); };
+            distortMode.CheckedChanged += (sender, e) => { if (distortMode.Checked) tiltMode.Checked = false; canvas.Invalidate(); };
+            var resetCorners = new Button { Text = "Reset corners", AutoSize = true };
+            resetCorners.Click += (sender, e) =>
+            { if (Selected != null) { Selected.Corners = null; Selected.Perspective = 0; canvas.Invalidate(); } };
+            strip.Controls.AddRange(new Control[] { tiltMode, distortMode, resetCorners });
+            var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft, Height = 38 };
+            var apply = new Button { Text = "Apply", DialogResult = DialogResult.OK };
+            var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel };
+            var save = new Button { Text = "Save as template...", AutoSize = true };
+            save.Click += (sender, e) => { SaveTemplate = true; DialogResult = DialogResult.OK; };
+            footer.Controls.AddRange(new Control[] { cancel, apply, save });
+            AcceptButton = apply; CancelButton = cancel;
+            Controls.Add(canvas); Controls.Add(inspector); Controls.Add(strip); Controls.Add(footer);
+            foreach (var element in elements.Where(layer => layer.Kind == "Image")) LoadImage(element.ImageName);
+            Reload(elements.LastOrDefault());
+        }
+
+        private void LoadImage(string name)
+        {
+            if (String.IsNullOrEmpty(name) || editorImages.ContainsKey(name)) return;
+            var input = inputs.FirstOrDefault(item => String.Equals(Path.GetFileName(item.Path), name, StringComparison.OrdinalIgnoreCase));
+            if (input == null) return;
+            try
+            {
+                using (var stream = File.OpenRead(input.Path))
+                using (var image = Image.FromStream(stream)) editorImages[name] = new Bitmap(image);
+            }
+            catch (ArgumentException) { }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                foreach (var image in editorImages.Values) image.Dispose();
+            base.Dispose(disposing);
+        }
+
+        private void AddLayer(string kind)
+        {
+            var element = new ReelElement { Kind = kind, Id = Guid.NewGuid().ToString("N") };
+            if (kind == "Image" || kind == "Image carousel")
+            {
+                element.Width = 35; element.Height = 45;
+                if (kind == "Image" && source.Items.Count > 0) element.ImageName = source.Items[0] as string;
+                LoadImage(element.ImageName);
+            }
+            if (kind == "Color panel") { element.Color = Color.FromArgb(32, 45, 59).ToArgb(); element.Height = 24; }
+            if (kind == "Caption") element.Height = 14;
+            if (kind == "Text") { element.Height = 30; element.Caption = "Text"; element.FontSize = 25; element.Bold = false; }
+            if (ReelElement.HasMain(kind))
+            {
+                var pair = ReelElement.SplitPair(element, Guid.NewGuid().ToString("N")).ToArray();
+                if (element.HasLockedGridShape) FitGridSize(element, false);
+                elements.AddRange(pair);
+            }
+            else elements.Add(element);
+            Reload(element);
+        }
+
+        private void MoveLayer(int delta)
+        {
+            int from = elements.IndexOf(Selected), to = from + delta;
+            if (from < 0 || to < 0 || to >= elements.Count) return;
+            var element = elements[from];
+            elements.RemoveAt(from);
+            elements.Insert(to, element);
+            Reload(element);
+        }
+
+        private void Reload(ReelElement selection)
+        {
+            updating = true;
+            try
+            {
+                layers.Items.Clear();
+                layers.Items.AddRange(elements.AsEnumerable().Reverse().Cast<object>().ToArray());
+                layers.SelectedItem = selection;
+            }
+            finally { updating = false; }
+            Inspect();
+        }
+
+        private void Inspect()
+        {
+            if (updating) return;
+            updating = true;
+            try
+            {
+                foreach (Control old in fields.Controls.Cast<Control>().ToArray()) old.Dispose();
+                syncFields.Clear();
+                var element = Selected;
+                source.Visible = element != null && element.Kind == "Image";
+                source.SelectedIndex = element == null || String.IsNullOrEmpty(element.ImageName) ? -1 : source.Items.IndexOf(element.ImageName);
+                if (element == null) return;
+                var table = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2 };
+                table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 113));
+                table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                fields.Controls.Add(table);
+                if (source.Visible && !String.IsNullOrEmpty(element.ImageName) && source.SelectedIndex < 0)
+                    Row(table, "", new Label { Text = "Saved image is unavailable. Choose a replacement above." }, 42);
+                Number(table, "Center X (%)", () => element.X, n => element.X = n, -10000, 10000, true);
+                Number(table, "Center Y (%)", () => element.Y, n => element.Y = n, -10000, 10000, true);
+                Action syncHeight = null;
+                Action syncWidth = Number(table, "Width (%)", () => element.Width, n =>
+                {
+                    element.Width = n;
+                    if (element.HasLockedGridShape) { FitGridSize(element, true); syncHeight(); }
+                }, .1m, 10000, true);
+                syncHeight = Number(table, "Height (%)", () => element.Height, n =>
+                {
+                    element.Height = n;
+                    if (element.HasLockedGridShape) { FitGridSize(element, false); syncWidth(); }
+                }, .1m, 10000, true);
+                Action updateGridShape = () =>
+                {
+                    if (!element.HasLockedGridShape) return;
+                    FitGridSize(element, true);
+                    syncWidth(); syncHeight();
+                };
+                Number(table, "Rotation (°)", () => element.Rotation, n => element.Rotation = n, -3600, 3600, false);
+                Number(table, "Tilt (°)", () => element.Tilt, n => element.Tilt = n, -82, 82, false);
+
+                Number(table, "Opacity (%)", () => element.Opacity, n => element.Opacity = n, 0, 100, true);
+                if (element.Kind == "Caption" || element.Kind == "Text") TextFields(table, element);
+                if (element.Kind == "Color panel")
+                    LayerColor(table, "Color", element.Color, value => element.Color = value);
+                bool menu = element.Kind.StartsWith("Jumping ", StringComparison.Ordinal) || element.Kind.StartsWith("Moving ", StringComparison.Ordinal);
+                if (menu || element.Kind == "Image carousel")
+                {
+                    Toggle(table, "Reverse strip direction", element.Reverse, value => element.Reverse = value);
+                    Toggle(table, "Reverse strip order", element.ReverseOrder, value => element.ReverseOrder = value);
+                }
+                if (menu)
+                {
+                    if (element.Kind != "Jumping list")
+                        Number(table, "Columns", () => element.Columns, n => { element.Columns = (int)n; updateGridShape(); }, 1, 64, false, 0);
+                    if (element.Kind == "Jumping grid" || element.Kind == "Jumping list")
+                        Number(table, "Rows", () => element.Rows, n => { element.Rows = (int)n; updateGridShape(); }, 1, 64, false, 0);
+                    if (element.Kind == "Jumping grid")
+                    {
+                        Toggle(table, "Lock grid proportions", element.LockGridProportions, value =>
+                        {
+                            element.LockGridProportions = value;
+                            updateGridShape();
+                        });
+                        Toggle(table, "Page through remaining images", element.PaginateGrid, value => element.PaginateGrid = value);
+                    }
+                    Toggle(table, "Frame behind images", element.FrameBehind, value => element.FrameBehind = value);
+                }
+            }
+            finally { updating = false; canvas.Invalidate(); }
+        }
+
+        private void LayerColor(TableLayoutPanel table, string name, int current, Action<int> save)
+        {
+            var color = Color.FromArgb(current);
+            var picker = new Button { Text = ColorTranslator.ToHtml(color), AccessibleName = name };
+            picker.Click += (sender, e) =>
+            {
+                using (var dialog = new ColorDialog { Color = color, FullOpen = true })
+                    if (dialog.ShowDialog(this) == DialogResult.OK)
+                    {
+                        color = dialog.Color;
+                        picker.Text = ColorTranslator.ToHtml(color);
+                        save(color.ToArgb());
+                        canvas.Invalidate();
+                    }
+            };
+            Row(table, name, picker);
+        }
+
+        private sealed class LayerTextEditor : RichTextBox
+        {
+            protected override bool ProcessCmdKey(ref Message message, Keys keyData)
+            {
+                if (Multiline && (keyData == Keys.Enter || keyData == (Keys.Shift | Keys.Enter)))
+                {
+                    SelectedText = "\n";
+                    return true;
+                }
+                return base.ProcessCmdKey(ref message, keyData);
+            }
+        }
+
+        private void TextFields(TableLayoutPanel table, ReelElement element)
+        {
+            bool multiline = element.Kind == "Text";
+            var caption = new LayerTextEditor { Multiline = multiline, WordWrap = multiline, HideSelection = false, DetectUrls = false,
+                ScrollBars = multiline ? RichTextBoxScrollBars.Vertical : RichTextBoxScrollBars.None, AccessibleName = "Text content",
+                ForeColor = Color.Black, BackColor = Color.White };
+            caption.Text = element.Caption ?? "";
+            var fallback = element.BaseTextStyle();
+            string lastText = caption.Text;
+            var textColors = Enumerable.Repeat(element.Color, lastText.Length).ToArray();
+            caption.SelectAll();
+            SetTextStyle(caption, fallback);
+            int start = 0;
+            foreach (var run in element.TextRuns ?? new ReelTextRun[0])
+            {
+                int length = Math.Min(caption.TextLength - start, Math.Max(0, run.Length));
+                if (length <= 0) continue;
+                caption.Select(start, length);
+                SetTextStyle(caption, run);
+                for (int i = start; i < start + length; i++) textColors[i] = run.Color;
+                start += length;
+            }
+            caption.Select(0, 0);
+            Row(table, "Text", caption, multiline ? 116 : 43);
+            Row(table, "", new Label { Text = "Select text to format it. Without a selection, formatting applies to the whole layer." }, 34);
+            if (fontNames == null)
+                using (var installed = new System.Drawing.Text.InstalledFontCollection())
+                    fontNames = installed.Families.Select(family => family.Name)
+                        .Distinct(StringComparer.CurrentCultureIgnoreCase).OrderBy(name => name,StringComparer.CurrentCultureIgnoreCase).ToArray();
+            var font = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Installed font" };
+            font.Items.AddRange(fontNames);
+            Row(table, "Font", font);
+            var size = new NumericUpDown { Minimum = 1, Maximum = 1000, DecimalPlaces = 1, AccessibleName = "Font size (%)" };
+            Row(table, "Font size (%)", size);
+            var styles = new TableLayoutPanel { ColumnCount = 2, RowCount = 2, Margin = new Padding(0) };
+            for (int i = 0; i < 2; i++)
+            {
+                styles.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+                styles.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+            }
+            var buttons = new List<KeyValuePair<FontStyle, CheckBox>>();
+            var color = new Button { AccessibleName = "Text color" };
+            bool synchronizing = false;
+            Action sync = () =>
+            {
+                if (synchronizing) return;
+                synchronizing = true;
+                try
+                {
+                    using (var selected = caption.SelectionFont)
+                    {
+                        var selection = GetTextFormat(caption);
+                        font.SelectedIndex = (selection.Mask & TextFaceMask) == 0 ? -1 : Array.FindIndex(fontNames,
+                            name => String.Equals(name, selection.Face, StringComparison.CurrentCultureIgnoreCase));
+                        if (selected != null) size.Value = Math.Max(size.Minimum, Math.Min(size.Maximum, (decimal)selected.SizeInPoints * 2.5m));
+                        foreach (var item in buttons)
+                            item.Value.Checked = selected != null && (selected.Style & item.Key) != 0;
+                    }
+                    Color current = PreviewTextColor(textColors, caption.SelectionStart, caption.SelectionLength, element.Color);
+                    color.Text = current.IsEmpty ? "Mixed colors" : ColorTranslator.ToHtml(current);
+                }
+                finally { synchronizing = false; }
+            };
+            Action save = () =>
+            {
+                int at = caption.SelectionStart, count = caption.SelectionLength;
+                var runs = new List<ReelTextRun>();
+                ReadTextStyles(caption, 0, caption.TextLength, textColors, runs);
+                caption.Select(at, count);
+                element.Caption = caption.Text;
+                element.TextRuns = runs.ToArray();
+                var style = runs.FirstOrDefault();
+                if (style != null) element.SetBaseTextStyle(style);
+                canvas.Invalidate();
+            };
+            Action<Action<ReelTextRun>> format = change =>
+            {
+                if (synchronizing) return;
+                synchronizing = true;
+                try
+                {
+                    int at = caption.SelectionStart, count = caption.SelectionLength;
+                    if (count == 0) caption.SelectAll();
+                    int begin = caption.SelectionStart;
+                    var affected = new List<ReelTextRun>();
+                    ReadTextStyles(caption, begin, caption.SelectionLength, textColors, affected);
+                    if (affected.Count == 0) affected.Add(element.BaseTextStyle());
+                    foreach (var run in affected)
+                    {
+                        caption.Select(begin, run.Length);
+                        change(run);
+                        for (int i = begin; i < begin + run.Length; i++) textColors[i] = run.Color;
+                        SetTextStyle(caption, run);
+                        if (caption.TextLength == 0) element.SetBaseTextStyle(run);
+                        begin += run.Length;
+                    }
+                    caption.Select(at, count);
+                    save();
+                }
+                finally { synchronizing = false; }
+                sync();
+            };
+            font.SelectedIndexChanged += (sender, e) =>
+            {
+                if (synchronizing) return;
+                string chosen = font.SelectedItem as string;
+                if (chosen != null) format(run => run.Font = chosen);
+            };
+            size.ValueChanged += (sender, e) => format(run => run.Size = (float)size.Value);
+            foreach (var flag in new[] { FontStyle.Bold, FontStyle.Italic, FontStyle.Underline, FontStyle.Strikeout })
+            {
+                string label = flag == FontStyle.Strikeout ? "Strikethrough" : flag.ToString();
+                var button = new CheckBox { Text = label, AccessibleName = label, Appearance = Appearance.Button,
+                    Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, Margin = new Padding(2) };
+                button.Click += (sender, e) => format(run => run.Style = button.Checked ? run.Style | flag : run.Style & ~flag);
+                styles.Controls.Add(button);
+                buttons.Add(new KeyValuePair<FontStyle, CheckBox>(flag, button));
+            }
+            Row(table, "", styles, 62);
+            color.Click += (sender, e) =>
+            {
+                Color selectedColor = PreviewTextColor(textColors, caption.SelectionStart, caption.SelectionLength, element.Color);
+                using (var dialog = new ColorDialog { Color = selectedColor.IsEmpty ? Color.FromArgb(element.Color) : selectedColor, FullOpen = true })
+                    if (dialog.ShowDialog(this) == DialogResult.OK) format(run => run.Color = dialog.Color.ToArgb());
+            };
+            Row(table, "Text color", color);
+            LayerColor(table, "Outline color", element.OutlineColor, value => element.OutlineColor = value);
+            Number(table, "Outline (px at 1080p)", () => element.OutlineWidth, value => element.OutlineWidth = value, 0, 200, false);
+            var align = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+            align.Items.AddRange(new[] { "Left", "Center", "Right" });
+            align.SelectedItem = element.TextAlignment ?? "Center";
+            align.SelectedIndexChanged += (sender, e) => { element.TextAlignment = align.Text; canvas.Invalidate(); };
+            Row(table, "Alignment", align);
+            caption.SelectionChanged += (sender, e) => sync();
+            caption.TextChanged += (sender, e) =>
+            {
+                if (synchronizing) return;
+                synchronizing = true;
+                try
+                {
+                    int at = caption.SelectionStart, count = caption.SelectionLength;
+                    string current = caption.Text;
+                    textColors = UpdateTextColors(lastText, current, at, textColors, element.Color);
+                    lastText = current;
+                    caption.SelectAll();
+                    caption.SelectionColor = Color.Black;
+                    caption.Select(at, count);
+                    save();
+                }
+                finally { synchronizing = false; }
+                sync();
+            };
+            sync();
+        }
+
+        private static Color PreviewTextColor(int[] colors, int start, int count, int defaultColor)
+        {
+            if (colors.Length == 0) return Color.FromArgb(defaultColor);
+            int index = Math.Min(colors.Length - 1, count == 0 ? Math.Max(0, start - 1) : start);
+            int color = colors[index];
+            for (int i = start + 1; i < Math.Min(colors.Length, start + count); i++)
+                if (colors[i] != color) return Color.Empty;
+            return Color.FromArgb(color);
+        }
+
+        private static int[] UpdateTextColors(string previous, string current, int caret, int[] colors, int defaultColor)
+        {
+            if (previous == current) return colors;
+            int suffix = 0;
+            int maxSuffix = Math.Min(previous.Length, current.Length - Math.Min(caret, current.Length));
+            while (suffix < maxSuffix && previous[previous.Length - suffix - 1] == current[current.Length - suffix - 1]) suffix++;
+            int prefix = 0;
+            int maxPrefix = Math.Min(previous.Length, current.Length) - suffix;
+            while (prefix < maxPrefix && previous[prefix] == current[prefix]) prefix++;
+            var updated = new int[current.Length];
+            int colorIndex = previous.Length - suffix > prefix ? prefix : Math.Max(0, prefix - 1);
+            int insertionColor = colors.Length > 0 ? colors[colorIndex] : defaultColor;
+            Array.Copy(colors, updated, prefix);
+            for (int i = prefix; i < updated.Length - suffix; i++) updated[i] = insertionColor;
+            Array.Copy(colors, colors.Length - suffix, updated, updated.Length - suffix, suffix);
+            return updated;
+        }
+
+        private static void SetTextStyle(RichTextBox caption, ReelTextRun run)
+        {
+            using (var font = ReelPlan.CreateLayerFont(run.Font, Math.Max(1, run.Size / 2.5f), run.Style, GraphicsUnit.Point))
+                caption.SelectionFont = font;
+            caption.SelectionColor = Color.Black;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct RichEditFormat
+        {
+            public uint Size, Mask, Effects;
+            public int Height, Offset;
+            public uint Color;
+            public byte CharacterSet, PitchAndFamily;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string Face;
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendMessage(IntPtr handle, int message, IntPtr parameter, ref RichEditFormat format);
+
+        private const uint TextFaceMask = 0x20000000;
+        private const uint TextStyleMask = TextFaceMask | 0x8000000F; // Face, size, bold, italic, underline and strikeout.
+
+        private static RichEditFormat GetTextFormat(RichTextBox caption)
+        {
+            const int getCharFormat = 0x043A;
+            var format = new RichEditFormat { Size = (uint)Marshal.SizeOf(typeof(RichEditFormat)) };
+            SendMessage(caption.Handle, getCharFormat, new IntPtr(1), ref format);
+            return format;
+        }
+
+        private static void ReadTextStyles(RichTextBox caption, int start, int count, int[] colors, List<ReelTextRun> result)
+        {
+            if (count == 0) return;
+            caption.Select(start, count);
+            var selection = GetTextFormat(caption);
+            if (count > 1 && (selection.Mask & TextStyleMask) != TextStyleMask)
+            {
+                int half = count / 2;
+                ReadTextStyles(caption, start, half, colors, result);
+                ReadTextStyles(caption, start + half, count - half, colors, result);
+                return;
+            }
+            using (var font = caption.SelectionFont)
+            {
+                var face = font ?? caption.Font;
+                int stop = start + count;
+                for (int index = start; index < stop;)
+                {
+                    int end = index + 1;
+                    while (end < stop && colors[end] == colors[index]) end++;
+                    var run = new ReelTextRun { Length = end - index, Color = colors[index],
+                        Font = String.IsNullOrEmpty(selection.Face) ? face.Name : selection.Face,
+                        Size = (float)Math.Round(face.SizeInPoints * 2.5, 2), Style = face.Style };
+                    if (result.Count > 0 && result[result.Count - 1].SameStyle(run)) result[result.Count - 1].Length += run.Length;
+                    else result.Add(run);
+                    index = end;
+                }
+            }
+        }
+
+        private static void Row(TableLayoutPanel table, string name, Control field, int rowHeight = 30)
+        {
+            int row = table.RowCount++;
+            table.RowStyles.Add(new RowStyle(SizeType.Absolute, rowHeight));
+            field.Dock = DockStyle.Fill;
+            if (String.IsNullOrEmpty(name))
+            {
+                table.Controls.Add(field, 0, row);
+                table.SetColumnSpan(field, 2);
+            }
+            else
+            {
+                table.Controls.Add(new Label { Text = name, TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, row);
+                table.Controls.Add(field, 1, row);
+            }
+        }
+
+        private void Toggle(TableLayoutPanel table, string label, bool checkedValue, Action<bool> write)
+        {
+            var check = new CheckBox { Text = label, Checked = checkedValue };
+            check.CheckedChanged += (sender, e) => { write(check.Checked); canvas.Invalidate(); };
+            Row(table, "", check);
+        }
+
+        private void FitGridSize(ReelElement layer, bool widthChanged)
+        {
+            float heightPerWidth = options.Width / (options.Height * layer.GridRatio);
+            if (widthChanged) layer.Height = layer.Width * heightPerWidth;
+            else layer.Width = layer.Height / heightPerWidth;
+        }
+
+        private Action Number(TableLayoutPanel table, string label, Func<float> read, Action<float> write,
+            decimal min, decimal max, bool percent, int decimals = 1)
+        {
+            var field = new NumericUpDown { Minimum = min, Maximum = max, DecimalPlaces = decimals, Increment = 1,
+                Dock = DockStyle.Right, Width = 78, AccessibleName = label };
+            var row = new Panel();
+            TrackBar slider = null;
+            if (percent)
+            {
+                slider = new TrackBar { Dock = DockStyle.Fill, Minimum = 0, Maximum = (int)Math.Min(150, max),
+                    TickStyle = TickStyle.None, AutoSize = false, AccessibleName = label + " slider" };
+                row.Controls.Add(slider);
+            }
+            row.Controls.Add(field);
+            bool syncing = false;
+            Action sync = () =>
+            {
+                syncing = true;
+                try
+                {
+                    float value = read();
+                    if (Single.IsNaN(value) || Single.IsInfinity(value)) value = 0;
+                    field.Value = Math.Round(Math.Max(min, Math.Min(max, (decimal)value)), decimals);
+                    if (slider != null) slider.Value = Math.Max(0, Math.Min(slider.Maximum, (int)Math.Round(field.Value)));
+                }
+                finally { syncing = false; }
+            };
+            Action<decimal> update = value =>
+            {
+                if (syncing || value < min || value > max) return;
+                write((float)value);
+                syncing = true;
+                try { if (slider != null) slider.Value = Math.Max(0, Math.Min(slider.Maximum, (int)Math.Round(value))); }
+                finally { syncing = false; }
+                canvas.Invalidate();
+            };
+            field.ValueChanged += (sender, e) => update(field.Value);
+            field.TextChanged += (sender, e) =>
+            {
+                decimal typed;
+                if (Decimal.TryParse(field.Text, NumberStyles.Number, CultureInfo.CurrentCulture, out typed)) update(typed);
+            };
+            if (slider != null) slider.ValueChanged += (sender, e) => { if (!syncing) field.Value = Math.Max(min, Math.Min(max, slider.Value)); };
+            syncFields.Add(sync);
+            sync();
+            Row(table, label, row);
+            return sync;
+        }
+
+        private PointF[] Outline(ReelElement layer, bool fitImage = false)
+        {
+            var plot = canvas.Plot;
+            var box = ReelPlan.LayerBounds(layer,plot.Width,plot.Height);
+            float cx = plot.Left+box.Left+box.Width/2, cy = plot.Top+box.Top+box.Height/2;
+            float w = box.Width, h = box.Height;
+            Image image;
+            if (fitImage && layer.Kind == "Image" && !String.IsNullOrEmpty(layer.ImageName) &&
+                layer.Corners == null && editorImages.TryGetValue(layer.ImageName,out image))
+            {
+                float scale = Math.Min(w / image.Width,h / image.Height);
+                w = image.Width*scale; h = image.Height*scale;
+            }
+            var corners = ReelPlan.LayerCorners(layer,w,h);
+            using (var rotation = new Matrix())
+            {
+                rotation.Translate(cx,cy);
+                rotation.Rotate(layer.Rotation % 360);
+                rotation.TransformPoints(corners);
+            }
+            return corners;
+        }
+
+        private void PaintScene(Graphics graphics)
+        {
+            options.Production.Scene = elements.ToArray();
+            using (var scene = new ReelPlan(options, inputs, null, true))
+                canvas.Present(graphics, scene, options.Height, scene.StripFrames / 5,
+                    options.BackgroundMode == "Transparent");
+            if (Selected == null) return;
+            var corners = Outline(Selected);
+            graphics.DrawPolygon(Pens.White, corners);
+            if (distortMode.Checked)
+            {
+                foreach (var corner in corners) graphics.FillRectangle(Brushes.DeepSkyBlue, GripBounds(corner));
+            }
+            else if (tiltMode.Checked) graphics.FillRectangle(Brushes.DeepSkyBlue, GripBounds(corners[1]));
+            else
+            {
+                graphics.FillEllipse(Brushes.DeepSkyBlue, GripBounds(RotationPoint(corners)));
+                graphics.FillRectangle(Brushes.DeepSkyBlue, GripBounds(corners[2]));
+            }
+        }
+
+        private static RectangleF GripBounds(PointF point) { return new RectangleF(point.X-6, point.Y-6, 12, 12); }
+        private static PointF RotationPoint(PointF[] corners)
+        {
+            float x = (corners[0].X + corners[1].X) / 2, y = (corners[0].Y + corners[1].Y) / 2;
+            float dx = corners[1].X-corners[0].X, dy = corners[1].Y-corners[0].Y;
+            float length = Math.Max(1, (float)Math.Sqrt(dx*dx+dy*dy));
+            return new PointF(x + 16*dy/length, y - 16*dx/length);
+        }
+
+        private void BeginGesture(MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            gesture = "Move";
+            cornerIndex = -1;
+            var selected = Selected;
+            if (selected != null)
+            {
+                var outline = Outline(selected);
+                if (distortMode.Checked)
+                {
+                    cornerIndex = Array.FindIndex(outline, point => GripBounds(point).Contains(e.Location));
+                    if (cornerIndex >= 0) gesture = "Distort";
+                }
+                else if (tiltMode.Checked)
+                {
+                    if (GripBounds(outline[1]).Contains(e.Location)) gesture = "Tilt";
+                }
+                else if (GripBounds(outline[2]).Contains(e.Location)) gesture = "Resize";
+                else if (GripBounds(RotationPoint(outline)).Contains(e.Location)) gesture = "Rotate";
+            }
+            if (gesture == "Move")
+            {
+                selected = null;
+                for (int i = elements.Count-1; i >= 0; i--)
+                    using (var path = new GraphicsPath())
+                    {
+                        if (elements[i].Opacity <= 0) continue;
+                        path.AddPolygon(Outline(elements[i], true));
+                        if (path.IsVisible(e.Location)) { selected = elements[i]; break; }
+                    }
+                if (selected == null) return;
+                layers.SelectedItem = selected;
+            }
+            drag = selected;
+            initial = selected.Copy();
+            origin = e.Location;
+            canvas.Capture = true;
+        }
+
+        private void DragGesture(Point point)
+        {
+            if (drag == null) return;
+            var plot = canvas.Plot;
+            if (plot.Width <= 0 || plot.Height <= 0) return;
+            float dx = point.X-origin.X, dy = point.Y-origin.Y;
+            if (gesture == "Move")
+            {
+                drag.X = initial.X + dx * 100 / plot.Width;
+                drag.Y = initial.Y + dy * 100 / plot.Height;
+            }
+            else if (gesture == "Tilt") drag.Tilt = Math.Max(-82, Math.Min(82, initial.Tilt + dy * 150 / plot.Height));
+            else if (gesture == "Distort")
+            {
+                var box = ReelPlan.LayerBounds(initial,plot.Width,plot.Height);
+                double angle = initial.Rotation * Math.PI / 180;
+                float px = (float)(dx*Math.Cos(angle)+dy*Math.Sin(angle))/box.Width;
+                float py = (float)(-dx*Math.Sin(angle)+dy*Math.Cos(angle))/box.Height;
+                if (drag.Corners == null || drag.Corners.Length != 8) drag.Corners = new float[8];
+                drag.Corners[cornerIndex*2] = Math.Max(-5,Math.Min(5, (initial.Corners == null ? 0 : initial.Corners[cornerIndex*2])+px));
+                drag.Corners[cornerIndex*2+1] = Math.Max(-5,Math.Min(5, (initial.Corners == null ? 0 : initial.Corners[cornerIndex*2+1])+py));
+            }
+            else
+            {
+                float cx = plot.Left + initial.X*plot.Width/100, cy = plot.Top + initial.Y*plot.Height/100;
+                double before = Math.Atan2(origin.Y-cy, origin.X-cx), after = Math.Atan2(point.Y-cy, point.X-cx);
+                if (gesture == "Rotate") drag.Rotation = (initial.Rotation + (float)((after-before)*180/Math.PI)) % 360;
+                else
+                {
+                    double priorRadius = Math.Max(1, Math.Sqrt(Math.Pow(origin.X-cx,2)+Math.Pow(origin.Y-cy,2)));
+                    double radius = Math.Sqrt(Math.Pow(point.X-cx,2)+Math.Pow(point.Y-cy,2));
+                    drag.Width = Math.Max(.1f, (float)(initial.Width * radius / priorRadius));
+                    drag.Height = Math.Max(.1f, (float)(initial.Height * radius / priorRadius));
+                    if (drag.HasLockedGridShape) FitGridSize(drag, true);
+                }
+            }
+            foreach (var sync in syncFields) sync();
+            canvas.Invalidate();
+        }
+    }
+
     public sealed class ReelProfile
     {
         public string Name { get; set; }
         public string Template { get; set; }
+        public bool IsTemplate { get; set; }
         public string Format { get; set; }
         public string BackgroundMode { get; set; }
         public string BackgroundImage { get; set; }
@@ -7226,8 +9544,16 @@ namespace AnimationTools
         public static ReelProfile[] Read(string path, string template)
         {
             if (!File.Exists(path)) return new ReelProfile[0];
-            return Parse(File.ReadAllLines(path)).Values.Where(p => p != null &&
-                SameTemplate(p.Template, template))
+            return Parse(File.ReadAllLines(path)).Values.Where(p => p != null && !p.IsTemplate &&
+                (template == null || SameTemplate(p.Template, template)))
+                .OrderBy(p => p.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
+        }
+
+        public static ReelProfile[] ReadTemplates(string path)
+        {
+            if (!File.Exists(path)) return new ReelProfile[0];
+            return Parse(File.ReadAllLines(path)).Values.Where(p => p != null && p.IsTemplate &&
+                ReelPlan.IsCustomTemplate(p.Template) && p.Production != null)
                 .OrderBy(p => p.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
         }
 
@@ -7248,7 +9574,7 @@ namespace AnimationTools
                     if (!acquired) throw new IOException("Another window is saving profiles. Try again.");
                     var lines = File.Exists(path) ? File.ReadAllLines(path).ToList() : new List<string>();
                     var known = Parse(lines);
-                    string name = known.Where(pair => pair.Value != null &&
+                    string name = known.Where(pair => pair.Value != null && pair.Value.IsTemplate == profile.IsTemplate &&
                         SameTemplate(pair.Value.Template, profile.Template)
                         && String.Equals(pair.Value.Name, profile.Name, StringComparison.OrdinalIgnoreCase)).Select(pair => pair.Key).FirstOrDefault();
                     if (name == null) name = "profile_" + Guid.NewGuid().ToString("N");
@@ -7328,7 +9654,9 @@ namespace AnimationTools
             columns.Controls.Add(order, 0, 1);
             choices = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
             choices.Items.Add("Add a filter...");
-            choices.Items.AddRange(ReelVideoFilter.Choices.Skip(1).ToArray());
+            choices.Items.Add("Brightness and contrast");
+            choices.Items.AddRange(ReelVideoFilter.Choices.Skip(1).Where(style => style != "Brightness and contrast")
+                .OrderBy(style => style, StringComparer.OrdinalIgnoreCase).ToArray());
             choices.SelectedIndex = 0;
             order.Controls.Add(choices, 0, 0);
 
@@ -7423,9 +9751,20 @@ namespace AnimationTools
             rows.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 140));
             rows.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             editor.Controls.Add(rows);
+            string description = ReelVideoFilter.Describe(current.Style);
+            if (description.Length > 0)
+            {
+                int row = rows.RowCount++;
+                rows.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+                var label = new Label { Text = description, Dock = DockStyle.Fill };
+                rows.Controls.Add(label, 0, row);
+                rows.SetColumnSpan(label, 2);
+            }
             AddSlider(rows, "Strength (%)", current.Strength, 0, Int32.MaxValue, 0, 200,
                 value => { current.Strength = value; Notify(); });
             const string intensity = "Imperfection intensity (%)";
+            ComboBox glassSelection = null, glassHue = null;
+            Control hueSpread = null;
             foreach (var setting in ReelVideoFilter.ControlsFor(current.Style))
             {
                 if (setting.Name == intensity)
@@ -7440,9 +9779,31 @@ namespace AnimationTools
                         Notify();
                     };
                 }
+                else if (setting.Labels != null)
+                {
+                    var choice = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill, AccessibleName = setting.Name };
+                    if (setting.Name == "Glass selection") glassSelection = choice;
+                    if (setting.Name == "Hue") glassHue = choice;
+                    choice.Items.AddRange(setting.Labels);
+                    choice.SelectedIndex = current.Value(setting);
+                    choice.SelectedIndexChanged += (sender, e) => { current.Parameters[setting.Name] = choice.SelectedIndex; Notify(); };
+                    int row = rows.RowCount++;
+                    rows.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+                    rows.Controls.Add(new Label { Text = setting.Name, TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, row);
+                    rows.Controls.Add(choice, 1, row);
+                }
                 else
-                    AddSlider(rows, setting.Name, current.Value(setting), setting.InputMin, setting.InputMax, setting.Minimum,
+                {
+                    var field = AddSlider(rows, setting.Name, current.Value(setting), setting.InputMin, setting.InputMax, setting.Minimum,
                         setting.Maximum, value => { current.Parameters[setting.Name] = value; Notify(); });
+                    if (setting.Name == "Hue spread (%)") hueSpread = field;
+                }
+            }
+            if (glassSelection != null && glassHue != null && hueSpread != null)
+            {
+                Action showHue = () => glassHue.Enabled = hueSpread.Enabled = glassSelection.SelectedIndex == 0;
+                glassSelection.SelectedIndexChanged += (sender, e) => showHue();
+                showHue();
             }
             if (current.Style == "CRT")
             {
@@ -7516,7 +9877,7 @@ namespace AnimationTools
             ffmpeg = executable;
             Text = "Production settings - " + Options.Template;
             ShowIcon = false;
-            ClientSize = new Size(635, 515);
+            ClientSize = new Size(800, 515);
             MinimumSize = new Size(550, 455);
             StartPosition = FormStartPosition.CenterParent;
             Padding = new Padding(12);
@@ -7561,24 +9922,7 @@ namespace AnimationTools
             Choice(audio, "Timing", Options.AudioTiming, value => Options.AudioTiming = value, "Match video - repeat audio",
                 "Match video - pad silence", "Use full audio", "Perfect audio and video loop");
             Note(audio, "The video duration is the default. Use full audio sets the duration to the selected track. The joint loop aligns both periods.");
-            var transitions = Page(tabs, "Transitions");
-            var transition = Choice(transitions, "Transition", Options.Transition, value => Options.Transition = value,
-                "Cut", "Crossfade", "Slide", "Glitch", "Flash", "Pixel burn", "Laser wipe");
-            var length = Number(transitions, "Length (ms)", Options.TransitionMs, 0, Int32.MaxValue, value => Options.TransitionMs = value);
-            var glitches = Choice(transitions, "Glitch style", Options.GlitchTransition, value => Options.GlitchTransition = value,
-                "Block scramble", "Horizontal tearing", "RGB split", "Classic");
-            var laserAngle = Choice(transitions, "Laser direction", Options.LaserAngle + " degrees",
-                value => Options.LaserAngle = Int32.Parse(value.Split(' ')[0], CultureInfo.InvariantCulture),
-                Enumerable.Range(0, 8).Select(i => (i * 45) + " degrees").ToArray());
-            var laserColor = AddColorOption(transitions, "Laser color", Options.LaserColor, value => Options.LaserColor = value);
-            Action showTransitions = () =>
-            {
-                ShowOption(length, transition.Text != "Cut");
-                ShowOption(glitches, transition.Text == "Glitch");
-                ShowOption(laserAngle, transition.Text == "Laser wipe");
-                ShowOption(laserColor, transition.Text == "Laser wipe");
-            };
-            transition.SelectedIndexChanged += (sender, e) => showTransitions(); showTransitions();
+            AddTransitions(Page(tabs, "Transitions"));
 
             if (Options.Template == "Custom Video Input")
             {
@@ -7633,21 +9977,24 @@ namespace AnimationTools
                     var wall = Page(tabs, "Wall and vignette");
                     Slider(wall, "Strip opacity (%)", Options.WallOpacity, 0, 100, 0, 100, value => Options.WallOpacity = value);
                     Slider(wall, "Row stagger (% of a tile)", Options.RowStagger, 0, 100, -10000, 10000, value => Options.RowStagger = value);
+                    Choice(wall, "Vignette corner", Options.VignetteCorner, value => Options.VignetteCorner = value,
+                        "Nearest corner to Main", "Top left", "Top right", "Bottom left", "Bottom right");
                     Slider(wall, "Vignette intensity (%)", Options.Vignette, 0, 100, 0, 100, value => Options.Vignette = value);
                     Slider(wall, "Vignette reach (%)", Options.VignetteReach, 1, 150, 1, 10000, value => Options.VignetteReach = value);
                     AddColorOption(wall, "Vignette color", Options.VignetteColor, value => Options.VignetteColor = value);
                     Note(wall, "Move the frame in Edit layout to shift the whole wall.");
                 }
                 var backdrop = Page(tabs, "Image backdrop");
-                Check(backdrop, "", "Show active image behind the main view", Options.Backdrop, value => Options.Backdrop = value);
-                Check(backdrop, "", "Use the image transition", Options.BackdropTransition, value => Options.BackdropTransition = value);
+                Check(backdrop, "", "Show image backdrop", Options.Backdrop, value => Options.Backdrop = value);
+                AddBackdropSource(backdrop);
+                Check(backdrop, "", "Follow the selected source's transition", Options.BackdropTransition, value => Options.BackdropTransition = value);
                 Check(backdrop, "", "Random position at each switch", Options.RandomBackdropPosition, value => Options.RandomBackdropPosition = value);
                 Check(backdrop, "", "Random size at each switch", Options.RandomBackdropSize, value => Options.RandomBackdropSize = value);
                 Slider(backdrop, "Variation (%)", Options.BackdropVariation, 0, 200, 0, 10000, value => Options.BackdropVariation = value);
                 Slider(backdrop, "Horizontal position (%)", Options.BackdropX, 0, 100, -10000, 10000, value => Options.BackdropX = value);
                 Slider(backdrop, "Vertical position (%)", Options.BackdropY, 0, 100, -10000, 10000, value => Options.BackdropY = value);
                 Slider(backdrop, "Size (%)", Options.BackdropScale, 1, 200, 1, 10000, value => Options.BackdropScale = value);
-                Slider(backdrop, "Opacity (%)", Options.BackdropOpacity, 0, 100, 0, 10000, value => Options.BackdropOpacity = value);
+                Slider(backdrop, "Opacity (%)", Options.BackdropOpacity, 0, 100, 0, 100, value => Options.BackdropOpacity = value);
             }
 
             var social = Page(tabs, "Social video");
@@ -7697,6 +10044,129 @@ namespace AnimationTools
             link.LinkClicked += (sender, e) => Process.Start((string)link.Tag);
             reload();
             TrackChanges(tabs);
+        }
+
+        private void AddBackdropSource(TableLayoutPanel page)
+        {
+            if (Options.Template == "Double filmstrip")
+            {
+                Choice(page, "Follow", Options.BackdropSource == "upper-main" ? "Upper Main" : "Lower Main",
+                    value => Options.BackdropSource = value == "Upper Main" ? "upper-main" : "lower-main",
+                    "Lower Main", "Upper Main");
+                return;
+            }
+            if (!ReelPlan.IsCustomTemplate(Options.Template)) return;
+
+            var layers = Options.ImageLayers().ToArray();
+            var labels = new List<string> { "Automatic (frontmost Main or carousel)" };
+            var ids = new List<string> { "" };
+            foreach (var layer in layers)
+            {
+                labels.Add((Options.Scene.Length - Array.IndexOf(Options.Scene, layer)) + ". " + layer);
+                ids.Add(layer.Id);
+            }
+            string target = Options.BackdropSource ?? "";
+            int selected = ids.IndexOf(target);
+            if (selected < 0)
+            {
+                selected = ids.Count;
+                labels.Add("Unavailable layer");
+                ids.Add(target);
+            }
+            var choice = Choice(page, "Follow", labels[selected], value => Options.BackdropSource = ids[labels.IndexOf(value)], labels.ToArray());
+            choice.Enabled = layers.Length > 0;
+            Note(page, layers.Length == 0 ? "Add an image layer in Edit layout to use a backdrop." :
+                "Automatic uses the frontmost Main or carousel, then the frontmost image layer. A chosen layer stays selected when you reorder the layout.");
+        }
+
+        private void AddTransitions(TableLayoutPanel page)
+        {
+            var names = new List<string> { "Project default" };
+            if (Options.Template == "Custom Video Input") Note(page, "Applies between source clips.");
+            else if (Options.Template == "Grid") Note(page, "Applies at the grid loop seam.");
+            var read = new List<Func<ReelTransition>> { Options.DefaultTransition };
+            var write = new List<Action<ReelTransition>> { Options.SetDefaultTransition };
+            if (Options.Template == "Double filmstrip")
+            {
+                names.Add("Upper Main"); read.Add(() => Options.UpperMainTransition); write.Add(value => Options.UpperMainTransition = value);
+                names.Add("Lower Main"); read.Add(() => Options.LowerMainTransition); write.Add(value => Options.LowerMainTransition = value);
+            }
+            var layers = Options.Scene ?? new ReelElement[0];
+            for (int i = layers.Length-1; i >= 0; i--)
+            {
+                var layer = layers[i];
+                if (layer.Kind != "Main" && layer.Kind != "Image carousel") continue;
+                names.Add(layer.Kind + " (layer " + (layers.Length-i) + ")");
+                read.Add(() => layer.MainTransition);
+                write.Add(value => layer.MainTransition = value);
+            }
+
+            var target = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+            target.Items.AddRange(names.ToArray());
+            if (names.Count > 1) Row(page, "Apply to", target);
+            var editor = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2 };
+            editor.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 164));
+            editor.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            int editorRow = page.RowCount++;
+            page.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            page.Controls.Add(editor, 0, editorRow);
+            page.SetColumnSpan(editor, 2);
+
+            Action rebuild = null;
+            rebuild = () =>
+            {
+                foreach (Control old in editor.Controls.Cast<Control>().ToArray()) old.Dispose();
+                editor.RowStyles.Clear();
+                editor.RowCount = 0;
+                int index = Math.Max(0, target.SelectedIndex);
+                var value = (read[index]() ?? Options.DefaultTransition()).Copy();
+                Action update = () => { write[index](value.Copy()); Notify(); };
+                var effect = Choice(editor, "Transition", value.Effect, option => { value.Effect = option; update(); },
+                    "Cut", "Crossfade", "Slide", "Glitch", "Flash", "Pixel burn", "Laser wipe");
+                var length = Number(editor, "Length (ms)", value.Length, 0, Int32.MaxValue, amount => { value.Length = amount; update(); });
+                var glitch = Choice(editor, "Glitch style", value.Glitch, option => { value.Glitch = option; update(); },
+                    "Block scramble", "Horizontal tearing", "RGB split", "Classic");
+                var direction = new FlowLayoutPanel { WrapContents = false, Margin = new Padding(0) };
+                var custom = new NumericUpDown { Minimum = -360, Maximum = 360, DecimalPlaces = 1, Increment = 1,
+                    Width = 75, AccessibleName = "Custom laser direction in degrees", Value = (decimal)(value.Angle % 360) };
+                var presets = new List<RadioButton>();
+                foreach (int angle in Enumerable.Range(0, 8).Select(i => i * 45))
+                {
+                    int degrees = angle;
+                    var preset = new RadioButton { Appearance = Appearance.Button, Text = degrees + "°", TextAlign = ContentAlignment.MiddleCenter,
+                        Width = 42, Height = 25, Margin = new Padding(1), Checked = custom.Value == degrees, Tag = degrees };
+                    preset.Click += (sender, e) => custom.Value = degrees;
+                    presets.Add(preset);
+                    direction.Controls.Add(preset);
+                }
+                direction.Controls.Add(custom);
+                custom.ValueChanged += (sender, e) =>
+                {
+                    value.Angle = (float)custom.Value;
+                    foreach (var preset in presets) preset.Checked = custom.Value == (int)preset.Tag;
+                    update();
+                };
+                Row(editor, "Laser direction", direction);
+                var color = AddColorOption(editor, "Laser color", value.Color, argb => { value.Color = argb; update(); });
+                if (index > 0)
+                {
+                    var reset = new Button { Text = "Use project default" };
+                    reset.Click += (sender, e) => { write[index](null); Notify(); rebuild(); };
+                    Row(editor, "", reset);
+                }
+                Action visibility = () =>
+                {
+                    ShowOption(length, effect.Text != "Cut");
+                    ShowOption(glitch, effect.Text == "Glitch");
+                    ShowOption(direction, effect.Text == "Laser wipe");
+                    ShowOption(color, effect.Text == "Laser wipe");
+                };
+                effect.SelectedIndexChanged += (sender, e) => visibility();
+                visibility();
+            };
+            target.SelectedIndexChanged += (sender, e) => rebuild();
+            target.SelectedIndex = 0;
+            if (names.Count == 1) target.Dispose();
         }
 
         private void TrackChanges(Control parent)
@@ -7866,7 +10336,14 @@ namespace AnimationTools
         private string gridSnapshot;
         private readonly ReelInput[] inputs;
         private readonly int warnSeconds;
-        private readonly ComboBox fps, resolution, format, background, duration, speedMode, glowStyle;
+        private readonly ComboBox fps, resolution, format, background, duration, speedMode, glowStyle, glowTarget, loopTarget;
+        private string[] glowTargetIds = new string[0];
+        private bool updatingGlowTargets;
+        private readonly GroupBox layerTimingBox;
+        private readonly TableLayoutPanel layerSpeedRows;
+        private Button layerSuggestions;
+        private string layerTimingKey;
+        private bool updatingTiming, findingLoops;
         private readonly NumericUpDown customFps, firstLoops, revolutionSeconds, loops, seconds, stripGap, glowIntensity, glowRadius, cloneFrames;
         private readonly TrackBar speedSlider, frameScale;
         private readonly NumericUpDown framePercent, speedValue;
@@ -7888,7 +10365,7 @@ namespace AnimationTools
         private readonly Button productionButton;
         private readonly GroupBox stripOptionBox, glowOptionBox;
         private readonly CheckBox socialMode;
-        private readonly GroupBox profileBox;
+
         private ReelProduction production = new ReelProduction();
         private string clipKey, clipDirectory;
         private string[][] cachedClips;
@@ -7910,6 +10387,15 @@ namespace AnimationTools
         private bool exporting, closing, ready, switchingFormat;
         private string activeTemplate = "Filmstrip";
         private long lastFrame = -1;
+        private Bitmap stillPreview;
+        private string stillPreviewKey;
+        private bool livePreview;
+        private string profileBaseline;
+        private readonly FlowLayoutPanel templateCards;
+        private ReelCanvas gridThumbnail;
+        private int thumbnailColumns, thumbnailRows, thumbnailTile, thumbnailPad, thumbnailOuter;
+        private HashSet<long> thumbnailBlocked, thumbnailOccupied;
+        private readonly Dictionary<string, ReelProduction> savedTemplates = new Dictionary<string, ReelProduction>(StringComparer.OrdinalIgnoreCase);
 
         public ReelWindow(string version, string executable, string directory, ReelInput[] input, int spacing,
             int warningSeconds, int defaultFps, int defaultHeight, string defaultFormat, string defaultSpeedMode,
@@ -7929,8 +10415,16 @@ namespace AnimationTools
             gridSnapshotError = selectedGridError;
             production = new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<ReelProduction>(productionDefaults) ?? new ReelProduction();
             string[] templatesAvailable = { "Filmstrip", "Double filmstrip", "Diagonal wall", "Grid", "Custom Video Input" };
+            foreach (var template in ReelProfiles.ReadTemplates(profilePath))
+                savedTemplates[template.Template] = template.Production;
             if (production.Template == "Filtered media") production.Template = "Custom Video Input";
-            if (!templatesAvailable.Contains(production.Template)) production.Template = "Filmstrip";
+            if (production.Template != null && savedTemplates.ContainsKey(production.Template))
+            {
+                var defaults = savedTemplates[production.Template];
+                if (production.Scene == null) production.Scene = defaults.Copy().Scene;
+            }
+            else if (!templatesAvailable.Contains(production.Template) && production.Template != ReelPlan.SandboxTemplate)
+                production.Template = "Filmstrip";
             activeTemplate = production.Template;
             filterSelection = String.IsNullOrWhiteSpace(defaultFilterChain) ?
                 ReelFilterSpec.FromLegacy(defaultVideoFilter, defaultFilterStrength, defaultCrtBorder) :
@@ -7954,28 +10448,34 @@ namespace AnimationTools
 
             var templates = Box("Templates");
             columns.Controls.Add(templates, 0, 0);
-            var cards = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true };
-            templates.Controls.Add(cards);
+            templateCards = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true };
+            templates.Controls.Add(templateCards);
 
-            foreach (string template in templatesAvailable)
+            foreach (string template in templatesAvailable.Concat(savedTemplates.Keys))
             {
                 string name = template;
                 var card = new Button { Width = 152, Height = 108, Padding = new Padding(3), FlatStyle = FlatStyle.Flat,
                     AccessibleName = name + " template", Cursor = Cursors.Hand, UseVisualStyleBackColor = false };
                 card.FlatAppearance.BorderColor = Color.FromArgb(92, 161, 239);
-                var title = new Label { Text = name, Dock = DockStyle.Top, Height = 23, ForeColor = Color.White,
+                var title = new Label { Text = ReelPlan.TemplateTitle(name), Dock = DockStyle.Top, Height = 23, ForeColor = Color.White,
                     TextAlign = ContentAlignment.MiddleCenter, Cursor = Cursors.Hand };
                 var tile = new ReelCanvas { Dock = DockStyle.Fill, Cursor = Cursors.Hand };
-                card.Controls.Add(tile); card.Controls.Add(title); cards.Controls.Add(card);
+                card.Controls.Add(tile); card.Controls.Add(title); templateCards.Controls.Add(card);
                 templateButtons.Add(name, card);
-                thumbnails.Add(tile);
                 title.Click += (sender, e) => card.PerformClick();
                 tile.Click += (sender, e) => card.PerformClick();
                 card.Click += (sender, e) => { SelectTemplate(name); card.Focus(); };
+                if (name == "Grid")
+                {
+                    gridThumbnail = tile;
+                    tile.Paint += (sender, e) => PaintGridThumbnail(e.Graphics);
+                    continue;
+                }
+                thumbnails.Add(tile);
                 var sampleSettings = new ReelSettings { Fps = 25, Height = 720, Speed = 450, Gap = 15, Loops = 1,
                     Duration = "Full revolutions", BackgroundColor = Color.FromArgb(32, 45, 59),
                     FrameColor = Color.Goldenrod, ShowFrame = true, Dividers = (float[])dividers.Clone(),
-                    Production = NewTemplateProduction(name) };
+                    Production = savedTemplates.ContainsKey(name) ? savedTemplates[name].Copy() : NewTemplateProduction(name) };
                 var sample = new ReelPlan(sampleSettings, new ReelInput[0], null, true);
                 thumbnailPlans.Add(sample);
                 tile.Paint += (sender, e) => tile.Present(e.Graphics, sample, sampleSettings.Height,
@@ -8011,6 +10511,18 @@ namespace AnimationTools
             duration = Choice(defaultDuration == "Strip passes" ? "Full revolutions" : defaultDuration,
                 "Perfect loop", "Full revolutions", "Seconds");
             AddRow(generalRows, "Duration", duration);
+            loopTarget = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Loop reference" };
+            loopTarget.SelectedIndexChanged += (sender,e) =>
+            {
+                if (updatingTiming || loopTarget.SelectedIndex < 0) return;
+                var layers = TimedLayers();
+                int index = loopTarget.SelectedIndex-1;
+                string id = index >= 0 && index < layers.Length ? layers[index].Id : null;
+                if (duration.Text == "Perfect loop") production.PerfectLoopLayer=id;
+                else production.RevolutionLayer=id;
+                Schedule();
+            };
+            AddRow(generalRows, "Loop reference", loopTarget);
             loops = Number(defaultLoops, 1, Int32.MaxValue);
             seconds = Number(defaultSeconds, 1, Int32.MaxValue);
             AddRow(generalRows, "", Inline(loops, seconds));
@@ -8033,6 +10545,11 @@ namespace AnimationTools
             };
             AddRow(generalRows, "Video mode", socialMode);
             FitOptionsBox(generalRows);
+            layerTimingBox = Box("Layer speeds");
+            layerTimingBox.Dock = DockStyle.None;
+            layerTimingBox.Width = 323;
+            layerSpeedRows = Rows(layerTimingBox);
+            optionStack.Controls.Add(layerTimingBox);
 
             var specific = stripOptionBox = Box("Filmstrip settings");
             specific.Dock = DockStyle.None;
@@ -8066,10 +10583,10 @@ namespace AnimationTools
             var layout = Button("Edit layout...");
             AddRow(specificRows, "Layout", layout);
             frame = new CheckBox { Text = "Show frame", Checked = showFrame, AutoSize = true };
-            AddRow(specificRows, "Center frame", frame);
+            AddRow(specificRows, "Selection frames", frame);
             frameScale = Slider(Math.Max(50, Math.Min(200, defaultFrameScale)), 50, 200, 25);
             framePercent = Number(defaultFrameScale, 1, 10000);
-            tooltips.SetToolTip(framePercent, "Enter a frame size from 1 to 10,000 percent of the strip height.");
+            tooltips.SetToolTip(framePercent, "Set all selection frames to 1 to 10,000 percent of their base size.");
             AddRow(specificRows, "Frame size", PercentRow(frameScale, framePercent, 62), 35);
             framePicker = Button("Pick color...");
             AddRow(specificRows, "", framePicker);
@@ -8090,7 +10607,7 @@ namespace AnimationTools
             specificRows.SetColumnSpan(opening, 2);
             FitOptionsBox(specificRows);
 
-            var effects = glowOptionBox = Box("Main image shadow / glow");
+            var effects = glowOptionBox = Box("Image shadow / glow");
             effects.Dock = DockStyle.None;
             effects.Size = new Size(323, 153);
             var effectRows = Rows(effects);
@@ -8103,6 +10620,9 @@ namespace AnimationTools
                 "Even outline + blur", "Rounded outline + blur");
             tooltips.SetToolTip(glowStyle, "Even outline keeps square corners bright. Rounded outline curves the glow around corners. Soft blur fades from the image.");
             AddRow(effectRows, "Effect", glow);
+            glowTarget = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+            glowTarget.AccessibleName = "Shadow / glow target";
+            AddRow(effectRows, "Apply to", glowTarget);
             AddRow(effectRows, "Style", glowStyle);
             AddRow(effectRows, "Color", glowPicker);
             var intensitySlider = Slider(Math.Min(100, defaultIntensity), 0, 100, 25);
@@ -8114,7 +10634,7 @@ namespace AnimationTools
             tooltips.SetToolTip(glowRadius, "Reach in pixels at 1080p. It scales with the output to keep the same appearance at 720p.");
             FitOptionsBox(effectRows);
 
-            var profiles = profileBox = Box(activeTemplate + " profiles");
+            var profiles = Box("Profiles");
             profiles.Dock = DockStyle.Bottom;
             var profileButtons = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 2,
                 Margin = new Padding(0) };
@@ -8123,6 +10643,14 @@ namespace AnimationTools
             profileButtons.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
             profileButtons.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
             profileButtons.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
+            var create = new Button { Text = ReelPlan.SandboxTemplate, AutoSize = true, Anchor = AnchorStyles.None,
+                UseVisualStyleBackColor = false, FlatStyle = FlatStyle.Flat, ForeColor = Color.White };
+            templateButtons.Add(ReelPlan.SandboxTemplate, create);
+            create.Click += (sender, e) => SelectTemplate(ReelPlan.SandboxTemplate);
+            var sandboxRow = new TableLayoutPanel { Dock = DockStyle.Bottom, Height = 38,
+                ColumnCount = 1, RowCount = 1 };
+            sandboxRow.Controls.Add(create, 0, 0);
+            MarkTemplate();
             var saveProfile = new Button { Text = "Save profile...", Size = new Size(110, 26), Anchor = AnchorStyles.None };
             var loadProfile = new Button { Text = "Load profile...", Size = saveProfile.Size, Anchor = AnchorStyles.None };
             saveProfile.Click += (sender, e) => SaveProfile();
@@ -8131,6 +10659,7 @@ namespace AnimationTools
             profileButtons.Controls.Add(loadProfile, 1, 1);
             profiles.Controls.Add(profileButtons);
             FitOptionsBox(profileButtons);
+            templates.Controls.Add(sandboxRow);
             templates.Controls.Add(profiles);
 
             var preview = Box("Preview");
@@ -8158,7 +10687,11 @@ namespace AnimationTools
             var recommendations = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(2), WrapContents = true };
             productionButton = Button("Production settings...");
             productionButton.Click += (sender, e) => EditProduction();
-            recommendations.Controls.AddRange(new Control[] { productionButton, recommended });
+            var mode = new ReelPreviewSwitch();
+            mode.CheckedChanged += (sender, e) => { livePreview = mode.Checked; viewer.Invalidate(); };
+            tooltips.SetToolTip(mode, "Preview shows filtered placeholders. Result plays the actual reel.");
+            recommendations.Controls.AddRange(new Control[] { productionButton, recommended,
+                Inline(new Label { Text = "Preview", AutoSize = true }, mode, new Label { Text = "Result", AutoSize = true }) });
             previewRows.Controls.Add(timing, 0, 0);
             previewRows.Controls.Add(viewer, 0, 1);
             previewRows.Controls.Add(recommendations, 0, 2);
@@ -8172,6 +10705,12 @@ namespace AnimationTools
             BindPercent(speedSlider, speedValue, Schedule);
             BindPercent(frameScale, framePercent, Schedule);
             glowStyle.SelectedIndexChanged += (sender, e) => Schedule();
+            glowTarget.SelectedIndexChanged += (sender, e) =>
+            {
+                if (updatingGlowTargets || glowTarget.SelectedIndex < 0) return;
+                production.GlowTarget = glowTargetIds[glowTarget.SelectedIndex];
+                Schedule();
+            };
             clone.CheckedChanged += (sender, e) => UpdateControls();
             glow.CheckedChanged += (sender, e) => UpdateControls();
             glowPicker.Click += (sender, e) => { glowColor = PickColor(glowColor); UpdateControls(); };
@@ -8188,7 +10727,17 @@ namespace AnimationTools
             overlayClear.Click += (sender, e) => { overlayPath = null; UpdateControls(); };
             layout.Click += (sender, e) =>
             {
-                using (var dialog = new ReelLayoutDialog(ReadSettings()))
+                if (ReelPlan.IsCustomTemplate(activeTemplate))
+                {
+                    using (var dialog = new ReelSceneDialog(ReadSettings(), inputs))
+                    {
+                        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                        production.Scene = dialog.Result;
+                        if (dialog.SaveTemplate) SaveCustomTemplate();
+                        UpdateControls();
+                    }
+                }
+                else using (var dialog = new ReelLayoutDialog(ReadSettings()))
                     if (dialog.ShowDialog(this) == DialogResult.OK)
                     {
                         production.Layout = dialog.Result;
@@ -8200,11 +10749,13 @@ namespace AnimationTools
             {
                 foreach (var tile in thumbnails) if (tile.Visible) tile.Invalidate();
                 long frameIndex = CurrentFrame();
-                if (frameIndex != lastFrame) { lastFrame = frameIndex; viewer.Invalidate(); }
+                if (livePreview && frameIndex != lastFrame) { lastFrame = frameIndex; viewer.Invalidate(); }
             };
             viewer.Paint += (sender, e) =>
             {
-                if (settings != null) viewer.Present(e.Graphics, plan, settings.Height, CurrentFrame(),
+                if (!ready) return;
+                if (!livePreview) PaintStillPreview(e.Graphics);
+                else if (settings != null) viewer.Present(e.Graphics, plan, settings.Height, CurrentFrame(),
                     settings.HasAlpha, settings.Filters, settings.Format == "WebM");
             };
             export.Click += (sender, e) => StartExport();
@@ -8232,6 +10783,7 @@ namespace AnimationTools
                 animation.Dispose();
                 refresh.Dispose();
                 tooltips.Dispose();
+                if (stillPreview != null) stillPreview.Dispose();
                 foreach (var sample in thumbnailPlans) sample.Dispose();
                 if (plan != null) plan.Dispose();
                 RemoveCache(mediaRoot);
@@ -8243,7 +10795,76 @@ namespace AnimationTools
                 UpdateControls();
                 animation.Start();
                 clock.Start();
+                MarkProfileClean();
             };
+        }
+
+        public void SetGridThumbnail(int columns, int rows, int tile, int pad, int extra, long[] blocked, long[] occupied)
+        {
+            thumbnailColumns = columns; thumbnailRows = rows; thumbnailTile = tile; thumbnailPad = pad; thumbnailOuter = extra;
+            thumbnailBlocked = new HashSet<long>(blocked);
+            thumbnailOccupied = new HashSet<long>(occupied);
+            gridThumbnail.AccessibleDescription = String.Format("{0} columns by {1} rows", columns, rows);
+            gridThumbnail.Invalidate();
+        }
+
+        private void PaintGridThumbnail(Graphics graphics)
+        {
+            if (thumbnailColumns == 0 || gridThumbnail.Width < 2 || gridThumbnail.Height < 2) return;
+            int pitch = thumbnailTile + 2 * thumbnailPad;
+            double width = (double)thumbnailColumns * pitch + 2 * thumbnailOuter;
+            double height = (double)thumbnailRows * pitch + 2 * thumbnailOuter;
+            double scale = Math.Min((gridThumbnail.Width - 2) / width, (gridThumbnail.Height - 2) / height);
+            float left = (float)((gridThumbnail.Width - width * scale) / 2);
+            float top = (float)((gridThumbnail.Height - height * scale) / 2);
+            float step = (float)(pitch * scale);
+            using (var background = new SolidBrush(Color.FromArgb(24, 34, 49)))
+            using (var empty = new SolidBrush(Color.FromArgb(65, 87, 116)))
+            using (var occupied = new SolidBrush(Color.FromArgb(132, 188, 243)))
+            {
+                graphics.FillRectangle(background, left, top, (float)(width * scale), (float)(height * scale));
+                if (step < 2) return;
+                float inset = Math.Max(.5f, (float)(thumbnailPad * scale));
+                float side = Math.Max(1, step - inset * 2);
+                left += (float)(thumbnailOuter * scale) + inset;
+                top += (float)(thumbnailOuter * scale) + inset;
+                for (int row = 0; row < thumbnailRows; row++)
+                    for (int column = 0; column < thumbnailColumns; column++)
+                    {
+                        long slot = (long)row * thumbnailColumns + column;
+                        if (!thumbnailBlocked.Contains(slot))
+                            graphics.FillRectangle(thumbnailOccupied.Contains(slot) ? occupied : empty,
+                                left + column * step, top + row * step, side, side);
+                    }
+            }
+        }
+
+        private void PaintStillPreview(Graphics graphics)
+        {
+            if (viewer.Width < 2 || viewer.Height < 2) return;
+            string key = generation + "|" + viewer.Width + "x" + viewer.Height;
+            if (stillPreviewKey != key)
+            {
+                var snapshot = ReadSettings();
+                if (settings != null && ReelProfiles.SameTemplate(settings.Production.Template, activeTemplate) && ReelPlan.IsClipTemplate(activeTemplate))
+                {
+                    snapshot.OutputWidth = settings.Width;
+                    snapshot.Height = settings.Height;
+                }
+                snapshot.BackgroundMode = snapshot.BackgroundMode == "Transparent" ? "Transparent" : "Color";
+                viewer.Aspect = (double)snapshot.Width / snapshot.Height;
+                if (stillPreview != null) stillPreview.Dispose();
+                stillPreview = new Bitmap(viewer.Width, viewer.Height, PixelFormat.Format32bppArgb);
+                using (var raster = Graphics.FromImage(stillPreview))
+                using (var sample = new ReelPlan(snapshot, inputs, null, true))
+                {
+                    raster.Clear(viewer.BackColor);
+                    viewer.Present(raster, sample, snapshot.Height, sample.StripFrames / 5,
+                        snapshot.HasAlpha, snapshot.Filters, snapshot.Format == "WebM");
+                }
+                stillPreviewKey = key;
+            }
+            graphics.DrawImageUnscaled(stillPreview, 0, 0);
         }
 
         private static GroupBox Box(string title) { return new GroupBox { Text = title, Dock = DockStyle.Fill, Padding = new Padding(8) }; }
@@ -8385,6 +11006,24 @@ namespace AnimationTools
             fps.Enabled = customFps.Enabled = format.Enabled = !production.Social;
             resolution.Enabled = !production.Social && !ReelPlan.IsClipTemplate(activeTemplate);
             stripOptionBox.Visible = glowOptionBox.Visible = !ReelPlan.IsClipTemplate(activeTemplate);
+            bool custom = ReelPlan.IsCustomTemplate(activeTemplate);
+            var stripRows = (TableLayoutPanel)speedMode.Parent;
+            foreach (var control in new[] { (Control)speedMode, speedTrack.Parent, speedIdeas })
+            {
+                int row = stripRows.GetRow(control);
+                if (row < 0) continue;
+                stripRows.RowStyles[row].Height = custom ? 0 : (control == speedTrack.Parent ? 36 : 32);
+                var caption = stripRows.GetControlFromPosition(0, row);
+                if (caption != null) caption.Visible = !custom;
+                control.Visible = !custom;
+            }
+            recommended.Visible = !custom;
+            stripRows.GetControlFromPosition(0, stripRows.GetRow(stripGap.Parent)).Text = custom ? "Tile spacing" : "Strip padding";
+            stripRows.GetControlFromPosition(0, stripRows.GetRow(speedMode)).Text =
+                activeTemplate == "Double filmstrip" ? "Shared strip speed" : "Strip speed";
+            FitOptionsBox(stripRows);
+            UpdateLayerTiming(custom);
+            UpdateGlowTargets(custom);
             customFps.Visible = fps.Text == "Custom";
             loops.Visible = duration.Text == "Full revolutions";
             seconds.Visible = duration.Text == "Seconds";
@@ -8394,8 +11033,11 @@ namespace AnimationTools
             revolutionSeconds.Visible = speedMode.Text == "Seconds per revolution";
             speedTrack.Visible = speedMode.Text == "Slow to fast";
             speedEntry.Visible = speedMode.Text != "Slow to fast";
-            frameScale.Enabled = framePercent.Enabled = frame.Checked;
-            glowIntensity.Enabled = glowRadius.Enabled = glowPicker.Enabled = glowStyle.Enabled = glow.Checked;
+            frame.Enabled = ReelPlan.HasSelectionFrames(production);
+            bool showFrames = frame.Enabled && frame.Checked;
+            frameScale.Enabled = framePercent.Enabled = showFrames;
+            glow.Enabled = !custom || production.ImageLayers().Any();
+            glowIntensity.Enabled = glowRadius.Enabled = glowPicker.Enabled = glowStyle.Enabled = glowTarget.Enabled = glow.Enabled && glow.Checked;
             glowPicker.Text = "Pick color...  " + ColorTranslator.ToHtml(glowColor);
             tooltips.SetToolTip(loops, "Number of complete strip passes.");
             tooltips.SetToolTip(seconds, "Exact export duration in seconds.");
@@ -8406,15 +11048,170 @@ namespace AnimationTools
             backgroundPicker.AutoSize = false;
             backgroundPicker.AutoEllipsis = true;
             tooltips.SetToolTip(backgroundPicker, source ?? "");
-            framePicker.Enabled = frame.Checked && String.IsNullOrEmpty(overlayPath);
+            framePicker.Enabled = showFrames && String.IsNullOrEmpty(overlayPath);
             framePicker.Text = "Pick color...  " + ColorTranslator.ToHtml(frameColor);
-            overlayPicker.Enabled = frame.Checked;
-            overlayClear.Enabled = frame.Checked && !String.IsNullOrEmpty(overlayPath);
+            overlayPicker.Enabled = showFrames;
+            overlayClear.Enabled = showFrames && !String.IsNullOrEmpty(overlayPath);
             tooltips.SetToolTip(overlayPicker, overlayPath ?? "");
             overlayPicker.Text = String.IsNullOrEmpty(overlayPath) ? "Use PNG / GIF..." : "Change file...";
             Schedule();
         }
 
+
+        private void UpdateGlowTargets(bool custom)
+        {
+            var labels = new List<string> { "All main images" };
+            var ids = new List<string> { "" };
+            if (custom)
+            {
+                var layers = production.Scene ?? new ReelElement[0];
+                foreach (var layer in layers.Reverse().Where(ReelPlan.SupportsGlow))
+                {
+                    labels.Add(LayerLabel(layer));
+                    ids.Add(layer.Id);
+                }
+            }
+            else
+            {
+                labels.Add(activeTemplate == "Double filmstrip" ? "Lower main" : "Main image");
+                ids.Add("lower-main");
+                if (activeTemplate == "Double filmstrip") { labels.Add("Upper main"); ids.Add("upper-main"); }
+            }
+
+            string target = production.GlowTarget ?? "";
+            int selected = ids.IndexOf(target);
+            if (custom && selected < 0)
+            {
+                selected = ids.Count;
+                labels.Add("Unavailable layer");
+                ids.Add(target);
+            }
+            updatingGlowTargets = true;
+            try
+            {
+                if (!ids.SequenceEqual(glowTargetIds) || !labels.SequenceEqual(glowTarget.Items.Cast<string>()))
+                {
+                    glowTargetIds = ids.ToArray();
+                    glowTarget.Items.Clear();
+                    glowTarget.Items.AddRange(labels.ToArray());
+                }
+                glowTarget.SelectedIndex = Math.Max(0, selected);
+            }
+            finally { updatingGlowTargets = false; }
+        }
+
+        private ReelElement[] TimedLayers()
+        {
+            return (production.Scene ?? new ReelElement[0]).Where(ReelPlan.HasLayerTiming).Reverse().ToArray();
+        }
+
+        private string LayerLabel(ReelElement layer)
+        {
+            return (production.Scene.Length-Array.IndexOf(production.Scene,layer)) + ". " + layer.Kind;
+        }
+
+        private void UpdateLayerTiming(bool custom)
+        {
+            if (custom && production.Scene != null && production.Scene.Any(layer => layer == null || String.IsNullOrEmpty(layer.Id)))
+                production.Scene = ReelElement.CopyScene(production.Scene);
+            var layers = custom ? TimedLayers() : new ReelElement[0];
+            if (custom)
+            {
+                if (!layers.Any(layer => layer.Id == production.RevolutionLayer)) production.RevolutionLayer = null;
+                if (!layers.Any(layer => layer.Id == production.PerfectLoopLayer)) production.PerfectLoopLayer = null;
+            }
+            bool visible = layers.Length > 0;
+            layerTimingBox.Visible = visible;
+            var generalRows = (TableLayoutPanel)loopTarget.Parent;
+            int at = generalRows.GetRow(loopTarget);
+            bool showReference = visible && duration.Text != "Seconds";
+            generalRows.RowStyles[at].Height = showReference ? 30 : 0;
+            generalRows.GetControlFromPosition(0,at).Visible = loopTarget.Visible = showReference;
+            FitOptionsBox(generalRows);
+            updatingTiming = true;
+            try
+            {
+                if (showReference)
+                {
+                    loopTarget.Items.Clear();
+                    loopTarget.Items.Add("All timed layers (shared loop)");
+                    loopTarget.Items.AddRange(layers.Select(LayerLabel).ToArray());
+                    string reference = duration.Text == "Perfect loop" ? production.PerfectLoopLayer : production.RevolutionLayer;
+                    loopTarget.SelectedIndex = Array.FindIndex(layers,layer => layer.Id == reference)+1;
+                }
+                string key = String.Join("|",layers.Select(layer => layer.Id + ":" + layer.Speed.ToString("R",CultureInfo.InvariantCulture)));
+                if (layerTimingKey == key) return;
+                layerTimingKey = key;
+                foreach (Control old in layerSpeedRows.Controls.Cast<Control>().ToArray()) old.Dispose();
+                layerSpeedRows.RowStyles.Clear();
+                layerSpeedRows.RowCount = 0;
+                foreach (var layer in layers)
+                {
+                    string id = layer.Id, caption = LayerLabel(layer);
+                    float configured = Single.IsNaN(layer.Speed) || Single.IsInfinity(layer.Speed) ? 100 : layer.Speed;
+                    var speed = new NumericUpDown { Minimum=0, Maximum=10000, DecimalPlaces=2, Increment=1, AccessibleName=caption+" speed (%)",
+                        Value=(decimal)Math.Max(0,Math.Min(10000,configured)) };
+                    var slider = Slider(Math.Max(0,Math.Min(150,(int)Math.Round(speed.Value))),0,150,25);
+                    BindPercent(slider,speed,() =>
+                    {
+                        var current = TimedLayers().FirstOrDefault(candidate => candidate.Id == id);
+                        if (current == null) return;
+                        current.Speed = (float)speed.Value;
+                        Schedule();
+                    });
+                    AddRow(layerSpeedRows,caption,PercentRow(slider,speed,67),34);
+                    tooltips.SetToolTip(speed,"At 100%, the layer advances by one image per second. Zero holds the first image.");
+                }
+                if (visible)
+                {
+                    layerSuggestions = Button("Suggest shorter loops...");
+                    layerSuggestions.Click += (sender,e) => SuggestLayerLoops();
+                    AddRow(layerSpeedRows,"",layerSuggestions);
+                }
+                else layerSuggestions = null;
+                FitOptionsBox(layerSpeedRows);
+            }
+            finally { updatingTiming=false; }
+        }
+
+        private async void SuggestLayerLoops()
+        {
+            if (plan == null || !export.Enabled || findingLoops) return;
+            var originalPlan = plan;
+            var layers = TimedLayers();
+            if (layers.Length == 0) return;
+            findingLoops = true;
+            try
+            {
+                status.Text = "Checking compatible loop lengths...";
+                var suggestions = await Task.Run(() => originalPlan.SuggestLayerLoops(warnSeconds));
+                if (IsDisposed || closing || !Object.ReferenceEquals(plan,originalPlan) || !export.Enabled) return;
+                status.Text = "";
+                if (suggestions.Length > 0)
+                {
+                    int selected = PickOption("Shorter loops", "Choose speed adjustments. Each layer changes by at most 15%.",
+                        suggestions.Cast<object>().ToArray());
+                    if (selected < 0) return;
+                    foreach (var layer in TimedLayers())
+                    {
+                        float speed;
+                        if (suggestions[selected].Speeds.TryGetValue(layer.Id,out speed)) layer.Speed=speed;
+                    }
+                    production.PerfectLoopLayer = null;
+                }
+                else
+                {
+                    int selected = PickOption("Shorter loops", "No shorter shared loop fits the limit with speed changes of 15% or less. " +
+                        "Choose a reference layer if the others can cut at the loop point.", layers.Select(LayerLabel).Cast<object>().ToArray());
+                    if (selected < 0) return;
+                    production.PerfectLoopLayer=layers[selected].Id;
+                }
+                duration.SelectedItem="Perfect loop";
+                UpdateControls();
+            }
+            catch (Exception ex) { if (!closing) MessageBox.Show(this,ex.Message,"Could not calculate loop options"); }
+            finally { findingLoops=false; }
+        }
 
         private ReelProfile CaptureProfile(string name)
         {
@@ -8433,54 +11230,162 @@ namespace AnimationTools
             };
         }
 
-        private void SaveProfile()
+        private string ProfileState()
+        {
+            return new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(CaptureProfile(""));
+        }
+
+        private void MarkProfileClean() { profileBaseline = ProfileState(); }
+
+        private bool ConfirmProfileChange()
+        {
+            if (profileBaseline == null || profileBaseline == ProfileState()) return true;
+            var result = MessageBox.Show(this, "Save the current settings as a profile before continuing?",
+                "Unsaved profile changes", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+            return result == DialogResult.No || (result == DialogResult.Yes && SaveProfile());
+        }
+
+        private string AskSaveName(string title, string[] existing, string initial = null)
+        {
+            using (var dialog = new Form { Text = title, ShowIcon = false, StartPosition = FormStartPosition.CenterParent,
+                FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
+                ClientSize = new Size(430, 119), Padding = new Padding(12), Font = Font })
+            {
+                var name = new ComboBox { Dock = DockStyle.Top, MaxLength = 100, DropDownStyle = ComboBoxStyle.DropDown };
+                name.Items.AddRange(existing);
+                name.Text = initial ?? "";
+                var caption = new Label { Dock = DockStyle.Top, Height = 22, Text = "Enter a new name or choose one to replace." };
+                var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft, Height = 35 };
+                var save = new Button { Text = "Save", DialogResult = DialogResult.OK, Enabled = !String.IsNullOrWhiteSpace(name.Text) };
+                var back = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel };
+                name.TextChanged += (sender, e) => save.Enabled = !String.IsNullOrWhiteSpace(name.Text);
+                footer.Controls.AddRange(new Control[] { save, back });
+                dialog.Controls.Add(name); dialog.Controls.Add(caption); dialog.Controls.Add(footer);
+                dialog.AcceptButton = save; dialog.CancelButton = back;
+                if (dialog.ShowDialog(this) != DialogResult.OK) return null;
+                string value = name.Text.Trim();
+                if (existing.Any(item => String.Equals(item, value, StringComparison.OrdinalIgnoreCase)) &&
+                    MessageBox.Show(this, "Replace \"" + value + "\"?", title, MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return null;
+                return value;
+            }
+        }
+
+        private bool SaveProfile()
         {
             try
             {
-                using (var dialog = new Form { Text = "Save " + activeTemplate + " profile", ShowIcon = false, StartPosition = FormStartPosition.CenterParent,
-                    FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false,
-                    ClientSize = new Size(420, 115), Padding = new Padding(12), Font = Font })
-                {
-                    var name = new TextBox { Dock = DockStyle.Top, MaxLength = 100 };
-                    var caption = new Label { Dock = DockStyle.Top, Height = 22, Text = "Profile name" };
-                    var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft, Height = 35 };
-                    var save = new Button { Text = "Save", DialogResult = DialogResult.OK, Enabled = false };
-                    var back = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel };
-                    name.TextChanged += (sender, e) => save.Enabled = !String.IsNullOrWhiteSpace(name.Text);
-                    footer.Controls.AddRange(new Control[] { save, back });
-                    dialog.Controls.Add(name);
-                    dialog.Controls.Add(caption);
-                    dialog.Controls.Add(footer);
-                    dialog.AcceptButton = save;
-                    dialog.CancelButton = back;
-                    if (dialog.ShowDialog(this) != DialogResult.OK) return;
-                    string value = name.Text.Trim();
-                    if (ReelProfiles.Read(profilePath, activeTemplate).Any(profile => String.Equals(profile.Name, value, StringComparison.OrdinalIgnoreCase)) &&
-                        MessageBox.Show(this, "Replace the saved profile \"" + value + "\"?", "Save " + activeTemplate + " profile",
-                            MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-                    ReelProfiles.Save(profilePath, CaptureProfile(value));
-                    status.Text = "Profile saved: " + value;
-                }
+                string value = AskSaveName("Save " + ReelPlan.TemplateTitle(activeTemplate) + " profile",
+                    ReelProfiles.Read(profilePath, activeTemplate).Select(profile => profile.Name).ToArray());
+                if (value == null) return false;
+                ReelProfiles.Save(profilePath, CaptureProfile(value));
+                status.Text = "Profile saved: " + value;
+                MarkProfileClean();
+                return true;
             }
-            catch (Exception ex) { MessageBox.Show(this, ex.Message, "Could not save profile", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message, "Could not save profile", MessageBoxButtons.OK, MessageBoxIcon.Error); return false; }
+        }
+
+        private void RegisterTemplate(string id, ReelProduction definition)
+        {
+            if (!savedTemplates.ContainsKey(id))
+            {
+                var card = new Button { Text = ReelPlan.TemplateTitle(id), Width = 152, Height = 46, UseVisualStyleBackColor = false,
+                    FlatStyle = FlatStyle.Flat, ForeColor = Color.White, AutoEllipsis = true, AccessibleName = ReelPlan.TemplateTitle(id) + " template" };
+                card.Click += (sender, e) => SelectTemplate(id);
+                templateButtons[id] = card;
+                templateCards.Controls.Add(card);
+            }
+            savedTemplates[id] = definition.Copy();
+        }
+
+        private void SaveCustomTemplate()
+        {
+            try
+            {
+                var existing = savedTemplates.Keys.Select(ReelPlan.TemplateTitle).ToArray();
+                string value = AskSaveName("Save custom template", existing, activeTemplate == ReelPlan.SandboxTemplate ? null : ReelPlan.TemplateTitle(activeTemplate));
+                if (value == null) return;
+                string id = savedTemplates.Keys.FirstOrDefault(key =>
+                    String.Equals(ReelPlan.TemplateTitle(key), value, StringComparison.OrdinalIgnoreCase)) ?? ReelPlan.CustomPrefix + value;
+                var definition = NewTemplateProduction(id);
+                definition.Scene = production.Copy().Scene;
+                ReelProfiles.Save(profilePath, new ReelProfile { Name = ReelPlan.TemplateTitle(id), Template = id,
+                    Production = definition, IsTemplate = true });
+                RegisterTemplate(id, definition);
+                activeTemplate = production.Template = id;
+
+                MarkTemplate();
+                status.Text = "Template saved: " + value;
+            }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message, "Could not save template", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        }
+
+        private ReelProfile PickProfile(ReelProfile[] profiles)
+        {
+            using (var dialog = new Form { Text = "Load profile", StartPosition = FormStartPosition.CenterParent, ShowIcon = false,
+                ClientSize = new Size(680, 330), MinimumSize = new Size(500, 300), Padding = new Padding(10), Font = Font })
+            {
+                var lists = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2 };
+                lists.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+                lists.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+                lists.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+                lists.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+                var current = new ListBox { Dock = DockStyle.Fill };
+                var all = new ListBox { Dock = DockStyle.Fill };
+                current.Items.AddRange(profiles.Where(p => ReelProfiles.SameTemplate(p.Template, activeTemplate)).ToArray());
+                all.Items.AddRange(profiles.Select(p => p.Name + " (" + ReelPlan.TemplateTitle(p.Template) + ")").ToArray());
+                lists.Controls.Add(new Label { Text = "Current template", AutoSize = true }, 0, 0);
+                lists.Controls.Add(new Label { Text = "All profiles", AutoSize = true }, 1, 0);
+                lists.Controls.Add(current, 0, 1); lists.Controls.Add(all, 1, 1);
+                var footer = new FlowLayoutPanel { Dock = DockStyle.Bottom, FlowDirection = FlowDirection.RightToLeft, Height = 36 };
+                var load = new Button { Text = "Load", DialogResult = DialogResult.OK, Enabled = false };
+                var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel };
+                current.SelectedIndexChanged += (sender, e) =>
+                {
+                    if (current.SelectedIndex >= 0) all.ClearSelected();
+                    load.Enabled = current.SelectedIndex >= 0 || all.SelectedIndex >= 0;
+                };
+                all.SelectedIndexChanged += (sender, e) =>
+                {
+                    if (all.SelectedIndex >= 0) current.ClearSelected();
+                    load.Enabled = current.SelectedIndex >= 0 || all.SelectedIndex >= 0;
+                };
+                footer.Controls.AddRange(new Control[] { load, cancel });
+                dialog.Controls.Add(lists); dialog.Controls.Add(footer);
+                dialog.AcceptButton = load; dialog.CancelButton = cancel;
+                if (dialog.ShowDialog(this) != DialogResult.OK) return null;
+                return all.SelectedIndex >= 0 ? profiles[all.SelectedIndex] : current.SelectedItem as ReelProfile;
+            }
         }
 
         private void LoadProfile()
         {
             try
             {
-                var profiles = ReelProfiles.Read(profilePath, activeTemplate);
+                var profiles = ReelProfiles.Read(profilePath, null);
                 if (profiles.Length == 0)
                 {
-                    MessageBox.Show(this, "No " + activeTemplate + " profiles are saved in env.yaml.", "Load profile");
+                    MessageBox.Show(this, "No profiles are saved in env.yaml.", "Load profile");
                     return;
                 }
-                var choice = PickOption("Load " + activeTemplate + " profile", "Choose a profile from env.yaml.", profiles);
-                if (choice >= 0)
+                var choice = PickProfile(profiles);
+                if (choice == null || !ConfirmProfileChange()) return;
+                string template = choice.Template == "Filtered media" ? "Custom Video Input" : choice.Template;
+                if (!templateButtons.ContainsKey(template))
                 {
-                    ApplyProfile(profiles[choice]);
-                    status.Text = "Profile loaded: " + profiles[choice].Name;
+                    if (!ReelPlan.IsCustomTemplate(template) || choice.Production == null)
+                        throw new InvalidOperationException("The selected profile has no usable template.");
+                    var definition = NewTemplateProduction(template);
+                    definition.Scene = choice.Production.Copy().Scene;
+                    ReelProfiles.Save(profilePath, new ReelProfile { Name = ReelPlan.TemplateTitle(template),
+                        Template = template, Production = definition, IsTemplate = true });
+                    RegisterTemplate(template, definition);
                 }
+                SwitchTemplate(template);
+                ApplyProfile(choice);
+                MarkProfileClean();
+                status.Text = "Profile loaded: " + choice.Name;
             }
             catch (Exception ex) { MessageBox.Show(this, ex.Message, "Could not load profile", MessageBoxButtons.OK, MessageBoxIcon.Error); }
         }
@@ -8674,9 +11579,10 @@ namespace AnimationTools
         {
             filterSelection = ReelFilterSpec.CopyList(filters);
             UpdateFilterCaption();
-            if (!exporting && settings != null)
+            stillPreviewKey = null;
+            if (!exporting)
             {
-                settings.Filters = filterSelection;
+                if (settings != null) settings.Filters = filterSelection;
                 viewer.Invalidate();
             }
         }
@@ -8730,6 +11636,8 @@ namespace AnimationTools
         {
             if (!ready || closing) return;
             export.Enabled = recommended.Enabled = speedIdeas.Enabled = false;
+            stillPreviewKey = null;
+            if (!livePreview) viewer.Invalidate();
             refresh.Stop();
             refresh.Start();
         }
@@ -8750,20 +11658,27 @@ namespace AnimationTools
 
         private void SelectTemplate(string template)
         {
-            if (template == activeTemplate) return;
+            if (ReelProfiles.SameTemplate(template, activeTemplate) || !ConfirmProfileChange()) return;
+            SwitchTemplate(template);
+            MarkProfileClean();
+        }
+
+        private void SwitchTemplate(string template)
+        {
+            if (ReelProfiles.SameTemplate(template, activeTemplate)) return;
             templateSettings[activeTemplate] = production.Copy();
             templateFilters[activeTemplate] = ReelFilterSpec.CopyList(filterSelection);
             var prior = production;
             activeTemplate = template;
             if (!templateSettings.TryGetValue(template, out production))
-                production = NewTemplateProduction(template);
+                production = savedTemplates.ContainsKey(template) ? savedTemplates[template].Copy() : NewTemplateProduction(template);
             production.Social = prior.Social;
             production.Platform = prior.Platform;
             production.Premium = prior.Premium;
             ReelFilterSpec[] filters;
             SetFilters(templateFilters.TryGetValue(template, out filters) ? filters : new ReelFilterSpec[0]);
             MarkTemplate();
-            profileBox.Text = template + " profiles";
+
             UpdateProductionCaption();
             UpdateControls();
         }
@@ -8830,6 +11745,24 @@ namespace AnimationTools
                 if (gridSnapshot == null) File.Delete(file);
                 if (closing) BeginInvoke(new Action(Close));
             }
+        }
+
+        private static string FrameGuide(ReelSettings settings, ReelPlan plan)
+        {
+            if (!settings.ShowFrame || !ReelPlan.HasSelectionFrames(settings.Production)) return "";
+            if (ReelPlan.IsCustomTemplate(settings.Production.Template))
+                return "Use square overlay artwork.\r\nFrame dimensions follow each layer's tile size.";
+            int open = plan.FrameOpening;
+            int edge = ReelPlan.FrameEdge(open);
+            if (settings.Production.Template == "Double filmstrip")
+            {
+                var layout = ReelLayout.For(settings);
+                float upperScale = Math.Max(1, settings.Height * layout.Upper.Height / 100f) / plan.Opening;
+                return String.Format("Lower: {0} px opening, {1} px artwork\r\nUpper: {2} px opening, {3} px artwork",
+                    open, open + 2 * edge, Math.Round(open * upperScale), Math.Round((open + 2 * edge) * upperScale));
+            }
+            return String.Format("Transparent opening: {0} x {0} px\r\nArtwork: {1} x {1} px", open, open + 2 * edge) +
+                (open < plan.Opening ? String.Format("\r\nTo show the whole GIF: {0} x {0} px", plan.Opening) : "");
         }
 
         private async Task<bool> PrepareClips(ReelSettings next, int request)
@@ -8957,6 +11890,7 @@ namespace AnimationTools
                 if (plan != null) plan.Dispose();
                 plan = replacement;
                 settings = next;
+                stillPreviewKey = null;
                 viewer.Aspect = (double)next.Width / next.Height;
                 if (Directory.Exists(mediaRoot))
                     foreach (string directory in Directory.GetDirectories(mediaRoot))
@@ -8965,19 +11899,20 @@ namespace AnimationTools
                             directory == Path.GetDirectoryName(decodedFrames[0]))) continue;
                         RemoveCache(directory);
                     }
-                opening.Text = String.Format("Transparent opening: {0} x {0} px\r\nArtwork: {1} x {1} px",
-                    plan.FrameOpening, plan.FrameOpening + 2 * ReelPlan.FrameEdge(plan.FrameOpening));
-                if (plan.FrameOpening < plan.Opening)
-                    opening.Text += String.Format("\r\nTo show the whole GIF: {0} x {0} px", plan.Opening);
+                opening.Text = FrameGuide(next, plan);
                 var openingRows = (TableLayoutPanel)opening.Parent;
-                openingRows.RowStyles[openingRows.GetRow(opening)].Height =
+                openingRows.RowStyles[openingRows.GetRow(opening)].Height = opening.Text.Length == 0 ? 0 :
                     opening.Font.Height * opening.Text.Split('\n').Length + opening.Margin.Vertical;
                 FitOptionsBox(openingRows);
                 timing.Text = "Export duration: " + ReelMedia.TimeText(plan.FrameCount, next.Fps) +
                     (ReelPlan.IsClipTemplate(activeTemplate) ? "   |   " + next.Production.Media.Length + " clips" :
-                    "   |   Strip pass: " + ReelMedia.TimeText(plan.StripFrames, next.Fps)) +
+                    ReelPlan.IsCustomTemplate(activeTemplate) ?
+                        "   |   Revolution: " + ReelMedia.TimeText(plan.RevolutionFrames,next.Fps) :
+                        "   |   Strip pass: " + ReelMedia.TimeText(plan.StripFrames, next.Fps)) +
                     "   |   " + next.Width + " x " + next.Height + "   |   " + next.Fps + " FPS";
                 if (next.SocialPreset != null) timing.Text += "\r\n" + next.SocialPreset.Name;
+                if (next.Duration == "Perfect loop" && !String.IsNullOrEmpty(next.Production.PerfectLoopLayer))
+                    timing.Text += "\r\nLoop follows one layer. Other layers may cut at the loop point.";
                 if (next.Duration != "Seconds" && next.CloneFrames > 0) timing.Text += "\r\nLast frame held for " + next.CloneFrames + " extra frames.";
                 clock.Restart();
                 viewer.Invalidate();
@@ -9094,8 +12029,7 @@ namespace AnimationTools
                     (done, total) => ((IProgress<Tuple<long, long>>)report).Report(Tuple.Create(done, total))));
                 status.Text = "Export complete.";
                 tooltips.SetToolTip(status, filename);
-                if (!closing) MessageBox.Show(this, "Export complete.\r\n\r\n" + filename, "Demo Reels",
-                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+
             }
             catch (OperationCanceledException) { status.Text = "Export canceled."; }
             catch (Exception ex)
@@ -9156,7 +12090,24 @@ namespace AnimationTools
         $startupSettings.reel_video_filter,$startupSettings.reel_video_filter_strength,$startupSettings.reel_crt_transparent_border,
         $startupSettings.reel_filter_chain,$startupSettings.reel_production,(Join-Path $scriptDir 'env.yaml'),
         $reelGridArguments,$grid.Extension,$reelGridError)
+    Update-ReelGridThumbnail
     $script:demoReelWindow.Show($form)
+}
+
+function Update-ReelGridThumbnail {
+    if (!$script:demoReelWindow -or $script:demoReelWindow.IsDisposed) { return }
+    $settings = $grid.Settings
+    try {
+        $columns = Get-Integer $settings.Columns 'Columns' 1 2147483647
+        $rows = Get-Integer $settings.Rows 'Rows' 1 2147483647
+        $size = Get-Integer $settings.Size 'Image size (px)' 1 32767
+        $pad = Get-Integer $settings.Padding 'Padding (px)' 0 16383
+        $layout = Get-GridTileLayout $settings $columns $rows
+        $batch = if ($previewCache.Batches.Count) { $previewCache.Batches[$previewCache.Selected] }
+        $script:demoReelWindow.SetGridThumbnail($columns, $rows, $size, $pad, (Get-GridOuterExtra $settings $pad),
+            [long[]]@($layout.Blocked | Where-Object { $null -ne $_ }),
+            [long[]]@($batch.Slots | Where-Object { $null -ne $_ }))
+    } catch { }
 }
 
 
@@ -9268,6 +12219,42 @@ function Initialize-AnimationSettings {
     }
 }
 
+function Copy-FFmpegDownloadStream($source,$output,[long]$total,[Diagnostics.Stopwatch]$clock) {
+    $buffer = [byte[]]::new(131072)
+    $received = 0L
+    $updated = -200
+    while (($length = $source.Read($buffer,0,$buffer.Length)) -gt 0) {
+        $output.Write($buffer,0,$length)
+        $received += $length
+        if ($clock.ElapsedMilliseconds - $updated -lt 200 -and $received -lt $total) { continue }
+        $updated = $clock.ElapsedMilliseconds
+        $speed = $received / [Math]::Max(.01,$clock.Elapsed.TotalSeconds)
+        $remaining = [Math]::Max(0,$total-$received)
+        $percent = [int][Math]::Min(100,[Math]::Floor(100.0*$received/$total))
+        $detail = '{0:N1} / {1:N1} MB ({2}%) | {3:N1} MB left | {4:N2} MB/s' -f ($received/1e6),($total/1e6),$percent,($remaining/1e6),($speed/1e6)
+        Write-Progress -Activity 'FFmpeg setup' -Status $detail -CurrentOperation 'Downloading FFmpeg Essentials (average speed)' -PercentComplete $percent -SecondsRemaining ([int][Math]::Min([int]::MaxValue,[Math]::Ceiling($remaining/$speed)))
+    }
+    if ($received -ne $total) { throw "The download stopped after $received of $total bytes." }
+}
+
+function Save-FFmpegDownload([string]$url,[string]$path,[long]$expectedSize) {
+    $request = [Net.HttpWebRequest][Net.WebRequest]::Create($url)
+    $request.Timeout = 20000
+    $request.ReadWriteTimeout = 20000
+    $request.UserAgent = 'Animation Tools'
+    Write-Progress -Activity 'FFmpeg setup' -Status 'Connecting to the download server'
+    $response = $request.GetResponse()
+    try {
+        $total = if ($response.ContentLength -gt 0) { $response.ContentLength } else { $expectedSize }
+        $source = $response.GetResponseStream()
+        try {
+            $output = [IO.File]::Create($path)
+            try { Copy-FFmpegDownloadStream $source $output $total ([Diagnostics.Stopwatch]::StartNew()) }
+            finally { $output.Dispose() }
+        } finally { $source.Dispose() }
+    } finally { $response.Dispose() }
+}
+
 function Initialize-AnimationFFmpeg {
     if ([IO.File]::Exists($ffmpeg)) { return }
     $sourcePage = 'https://www.gyan.dev/ffmpeg/builds/'
@@ -9288,12 +12275,14 @@ function Initialize-AnimationFFmpeg {
         [void][IO.Directory]::CreateDirectory($stage)
         $local = Join-Path $stage $archive
         try {
-            Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 600 -OutFile $local
+            Save-FFmpegDownload $url $local $bytes
+            Write-Progress -Activity 'FFmpeg setup' -Status 'Verifying the SHA-256 checksum'
             $sum = (Invoke-WebRequest -Uri ($url + '.sha256') -UseBasicParsing -TimeoutSec 20).Content
             if ($sum -is [byte[]]) { $sum = [Text.Encoding]::ASCII.GetString($sum) }
             if ($sum -notmatch '\b[a-fA-F0-9]{64}\b' -or (Get-FileHash -LiteralPath $local).Hash -ne $Matches[0]) {
                 throw 'The FFmpeg archive did not match the provider checksum.'
             }
+            Write-Progress -Activity 'FFmpeg setup' -Status 'Extracting ffmpeg.exe'
             $exe = Join-Path $stage 'ffmpeg.exe'
             if ($tar) {
                 $entry = @(& $tar.Source -tf $local | Where-Object { $_ -match '^[a-zA-Z0-9_.-]+/bin/ffmpeg\.exe$' }) | Select-Object -First 1
@@ -9310,7 +12299,9 @@ function Initialize-AnimationFFmpeg {
                 } finally { $zip.Dispose() }
             }
             if (![IO.File]::Exists($ffmpeg)) { [IO.File]::Move($exe,$ffmpeg) }
+            Write-Host 'FFmpeg is ready.'
         } finally {
+            Write-Progress -Activity 'FFmpeg setup' -Completed
             if ([IO.Directory]::Exists($stage)) { [IO.Directory]::Delete($stage,$true) }
         }
     } catch {
@@ -10542,6 +13533,7 @@ if ($mode -eq 'grid') {
     }
 
     function Update-GridPreviewSidebar {
+        Update-ReelGridThumbnail
         $count = $previewCache.Batches.Count
         $showSidebar = $splitIntoGrids.Checked -and $count -gt 0
         $sidebarWidth = if ($showSidebar) { [Math]::Min(174, [int]($previewHost.Width * 0.46)) } else { 0 }
@@ -10747,6 +13739,7 @@ if ($mode -eq 'grid') {
 
     function Set-MainGridPreview([int]$index) {
         $previewCache.Selected = $index
+        Update-ReelGridThumbnail
         $batch = if ($index -ge 0 -and $index -lt $previewCache.Batches.Count) { $previewCache.Batches[$index] }
         Show-BatchGifOptions $batch
         Request-EncodedPreview
@@ -11610,7 +14603,7 @@ public static class GridCommandDiff {
         })
     }
     $keepGridNumbers.Add_CheckedChanged({ $commandView.Dirty = $true })
-    $matchOuterPadding.Add_CheckedChanged({ Request-EncodedPreview })
+    $matchOuterPadding.Add_CheckedChanged({ Update-ReelGridThumbnail; Request-EncodedPreview })
     $fillStillTiles.Add_CheckedChanged({ Refresh-GridImages })
     foreach ($box in $grid.Settings.GifPalette,$grid.Settings.GifDither,$grid.Settings.GifColorLimit,$grid.Settings.InterpolationMethod) {
         $box.Add_SelectedIndexChanged({ Request-EncodedPreview })
